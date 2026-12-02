@@ -39,6 +39,9 @@ ifneq ($(strip $(SPECTRA_DIR)),)
   INCLUDES += -I$(SPECTRA_DIR)
 endif
 
+# Position-independent code so lib/libsam.a can be linked into python/sam.so
+CXXFLAGS += -fPIC
+
 # MPI is required (checked by `make config`)
 CXXFLAGS += -DUSE_MPI
 

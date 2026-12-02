@@ -5,6 +5,7 @@
 #   make apps       build only the programs in app/tutorial and app/work
 #                   (-> bin/tutorial, bin/work)
 #   make test       build and run the regression tests in test/
+#   make python     build the Python extension (python/sam.so)
 #   make clean      clean built objects, lib, and binaries
 #   make distclean  reset to pristine state
 #   make data       download the released operator expansions into the data
@@ -38,6 +39,10 @@ apps: lib
 test: lib
 	$(MAKE) -C test
 
+.PHONY: python
+python: lib
+	$(MAKE) -C python
+
 .PHONY: config reconfigure
 config reconfigure:
 	@bash $(CONFIG_DIR)/configure.sh $(CONFIG_ARGS)
@@ -45,9 +50,11 @@ config reconfigure:
 .PHONY: clean
 clean:
 	rm -rf $(SAM_ROOT)/bin $(SAM_ROOT)/lib
+	rm -f $(SAM_ROOT)/python/sam.so $(SAM_ROOT)/python/sam.d
 	$(MAKE) -C src clean 2>/dev/null || true
 	$(MAKE) -C app clean 2>/dev/null || true
 	$(MAKE) -C test clean 2>/dev/null || true
+	$(MAKE) -C python clean 2>/dev/null || true
 
 .PHONY: distclean
 distclean: clean
