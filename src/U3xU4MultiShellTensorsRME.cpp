@@ -11,6 +11,7 @@
 #include <U4_U9Coeffs.h>
 
 #include <RME.h>
+#include <sam.h>
 #include <U3xU4irrep.h>
 #include <U3xU4MultiShellTensors.h>
 
@@ -25,6 +26,7 @@ namespace U3xU4
   // an array copy. The U9 args (intermediate irrep labels) recur across the
   // hundreds of millions of RME calls, so each thread caches an OWNING copy and
   // hands back a const reference -- no contention, no copy, once computed.
+  // Cleared whenever sam::clear() bumps u9_cache_epoch().
   namespace {
     template <class DB>
     const u3::U3U9<std::vector<double>>& cached_U3U9(DB& db,
@@ -39,6 +41,12 @@ namespace U3xU4
       using Key = std::array<uint8_t, 18>;
       thread_local std::unordered_map<Key, u3::U3U9<std::vector<double>>,
                                       boost::hash<Key>> cache;
+      thread_local uint64_t cur_epoch = 0;
+      if (u9_cache_epoch() != cur_epoch)
+      {
+        cache.clear();
+        cur_epoch = u9_cache_epoch();
+      }
       const Key key{
           (uint8_t)A.lam(),(uint8_t)A.mu(), (uint8_t)B.lam(),(uint8_t)B.mu(),
           (uint8_t)C.lam(),(uint8_t)C.mu(), (uint8_t)D.lam(),(uint8_t)D.mu(),
@@ -71,6 +79,12 @@ namespace U3xU4
       using Key = std::array<uint8_t, 27>;
       thread_local std::unordered_map<Key, u4::U4U9<std::vector<double>>,
                                       boost::hash<Key>> cache;
+      thread_local uint64_t cur_epoch = 0;
+      if (u9_cache_epoch() != cur_epoch)
+      {
+        cache.clear();
+        cur_epoch = u9_cache_epoch();
+      }
       const Key key{
           (uint8_t)A.P1(),(uint8_t)A.P2(),(uint8_t)A.P3(),
           (uint8_t)B.P1(),(uint8_t)B.P2(),(uint8_t)B.P3(),
