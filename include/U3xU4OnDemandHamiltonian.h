@@ -118,6 +118,51 @@ public:
   std::vector<double> elements(const std::vector<int64_t>& row_indices,
                                const std::vector<int64_t>& col_indices);
 
+  /**
+   * Starting basis state index of each irrep (length n_irreps + 1; last entry
+   * equals dim()).
+   */
+  const std::vector<uint64_t>& irrep_offsets() const { return irrep_offset_; }
+
+  /**
+   * Terminal-irrep block index in [0, n_terminal_blocks) for each basis irrep
+   * (length n_irreps).
+   */
+  const std::vector<uint32_t>& irrep_terminal_blocks() const
+  {
+    return irrep_user_block_;
+  }
+
+  /**
+   * Canonical lower-triangle (bra_id >= ket_id) symmetry-allowed connected
+   * basis-irrep pairs as three parallel arrays (bra_ids, ket_ids, block_ids),
+   * each of length n_connected_irrep_pairs().
+   */
+  std::tuple<std::vector<uint32_t>, std::vector<uint32_t>,
+             std::vector<uint32_t>>
+  connected_irrep_pairs() const;
+
+  /**
+   * Compute bilinear contractions bra_vec[bra]^T H^{(ci)} ket_vec[ket] for the
+   * requested connected irrep-pair indices ci in [0, n_connected_irrep_pairs).
+   *
+   * For diagonal irrep pairs (bra_id == ket_id), the full symmetric subblock
+   * contraction is returned; for off-diagonal pairs (bra_id > ket_id), the
+   * rectangular subblock contraction over bra_id x ket_id is returned.
+   *
+   * @param pair_indices Connected irrep-pair indices into connected_irrep_pairs().
+   * @param bra_vec Pointer to length-dim() array for bra amplitudes.
+   * @param ket_vec Pointer to length-dim() array for ket amplitudes.
+   */
+  std::vector<double> bilinear_irrep_pairs(
+      const std::vector<uint32_t>& pair_indices, const double* bra_vec,
+      const double* ket_vec);
+
+  std::vector<double> bilinear_irrep_pairs(
+      const std::vector<uint32_t>& pair_indices,
+      const std::vector<double>& bra_vec,
+      const std::vector<double>& ket_vec);
+
 private:
   const U3xU4::ManyNucleonBasis& basis_;
   std::string interaction_;

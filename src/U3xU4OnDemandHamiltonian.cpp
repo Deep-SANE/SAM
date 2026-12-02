@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
@@ -105,6 +106,7 @@ void OnDemandHamiltonian::prepare_selection_graph()
 
   std::vector<std::array<int16_t, 5>> term(n_irreps_);
   std::vector<std::array<int16_t, 7>> user_keys(n_irreps_);
+  std::vector<U3xU4::irrep> irrep_term_u3u4(n_irreps_);
 
   for (size_t id = 0; id < n_irreps_; ++id)
   {
@@ -128,6 +130,7 @@ void OnDemandHamiltonian::prepare_selection_graph()
 
     const U3xU4::irrep& t =
         irr.omega.empty() ? irr.gamma[0].u3u4() : irr.omega.back().u3u4();
+    irrep_term_u3u4[id] = t;
     term[id] = {static_cast<int16_t>(t.lam()), static_cast<int16_t>(t.mu()),
                 static_cast<int16_t>(t.P1()), static_cast<int16_t>(t.P2()),
                 static_cast<int16_t>(t.P3())};
@@ -160,19 +163,28 @@ void OnDemandHamiltonian::prepare_selection_graph()
 
   // Assign terminal-irrep block IDs in lexicographic order of normalized
   // terminal [f1, f2, f3, g1, g2, g3, g4] labels
+  std::vector<U3xU4::irrep> term_block_u3u4;
   {
     auto unique_keys = user_keys;
     std::sort(unique_keys.begin(), unique_keys.end());
     unique_keys.erase(std::unique(unique_keys.begin(), unique_keys.end()),
                       unique_keys.end());
     n_user_blocks_ = unique_keys.size();
+    term_block_u3u4.resize(n_user_blocks_);
+    std::vector<uint8_t> term_block_set(n_user_blocks_, 0);
 
     for (size_t id = 0; id < n_irreps_; ++id)
     {
       auto it = std::lower_bound(unique_keys.begin(), unique_keys.end(),
                                  user_keys[id]);
-      irrep_user_block_[id] =
+      const uint32_t ub =
           static_cast<uint32_t>(std::distance(unique_keys.begin(), it));
+      irrep_user_block_[id] = ub;
+      if (!term_block_set[ub])
+      {
+        term_block_u3u4[ub] = irrep_term_u3u4[id];
+        term_block_set[ub] = 1;
+      }
     }
   }
 
@@ -184,6 +196,101 @@ void OnDemandHamiltonian::prepare_selection_graph()
   if (tensors_.empty() || std::fabs(cgcJ_) == 0.0 || n_irreps_ == 0)
   {
     return;
+  }
+
+  // Precompute per-tensor active-shell bitmasks and terminal operator irreps
+  const bool use_shell_bitmask = (basis_.maxShell() < 64);
+  std::vector<uint64_t> tensor_shell_mask(tensors_.size(), 0);
+  size_t max_tensor_shells = 0;
+
+  using OpTermKey = std::array<int, 6>; // (lam, mu, n14, n24, n34, n44)
+  std::map<OpTermKey, uint32_t> op_term_map;
+  std::vector<std::pair<u3::irrep, u4::irrep>> unique_op_terms;
+  std::vector<std::vector<uint32_t>> tensor_op_term_ids(tensors_.size());
+
+  auto register_op_term = [&](const u3::irrep& u3_irr, const u4::irrep& u4_irr)
+  {
+    const OpTermKey key = {u3_irr.lam(), u3_irr.mu(),  u4_irr.n14(),
+                           u4_irr.n24(), u4_irr.n34(), u4_irr.n44()};
+    auto [it, inserted] = op_term_map.emplace(
+        key, static_cast<uint32_t>(unique_op_terms.size()));
+    if (inserted) unique_op_terms.emplace_back(u3_irr, u4_irr);
+    return it->second;
+  };
+
+  for (size_t i = 0; i < tensors_.size(); ++i)
+  {
+    const auto& gammas = tensors_[i].Gammas();
+    max_tensor_shells = std::max(max_tensor_shells, gammas.size());
+    if (use_shell_bitmask)
+    {
+      uint64_t mask = 0;
+      for (const auto& G : gammas)
+      {
+        mask |= (uint64_t{1} << G.shell());
+      }
+      tensor_shell_mask[i] = mask;
+    }
+
+    auto& ids = tensor_op_term_ids[i];
+    if (gammas.size() == 1)
+    {
+      ids.push_back(register_op_term(gammas[0].u3(), gammas[0].u4()));
+    }
+    else
+    {
+      for (const auto& [Omega, _] : tensors_[i].Omegas_LLSSTTstrengths())
+      {
+        if (!Omega.empty())
+        {
+          const auto& ob = Omega.back();
+          ids.push_back(register_op_term(ob.u3(), ob.u4()));
+        }
+      }
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  }
+
+  const size_t n_op_terms = unique_op_terms.size();
+  const size_t n_op_words = (n_op_terms + 63) / 64;
+  std::vector<uint64_t> tensor_op_bits(tensors_.size() * n_op_words, 0);
+  for (size_t i = 0; i < tensors_.size(); ++i)
+  {
+    for (uint32_t op_id : tensor_op_term_ids[i])
+    {
+      tensor_op_bits[i * n_op_words + (op_id >> 6)] |=
+          (uint64_t{1} << (op_id & 63u));
+    }
+  }
+
+  // Precompute terminal-irrep U(3) x U(4) coupling table across all
+  // (ub_bra, ub_ket) pairs: bit op_id is set iff op_id couples ub_ket -> ub_bra
+  std::vector<uint64_t> term_allowed(
+      n_user_blocks_ * n_user_blocks_ * n_op_words, 0);
+  if (n_op_words > 0)
+  {
+#pragma omp parallel for schedule(dynamic)
+    for (size_t ub_bra = 0; ub_bra < n_user_blocks_; ++ub_bra)
+    {
+      const auto& b_u3 = term_block_u3u4[ub_bra].u3();
+      const auto& b_u4 = term_block_u3u4[ub_bra].u4();
+      for (size_t ub_ket = 0; ub_ket < n_user_blocks_; ++ub_ket)
+      {
+        const auto& k_u3 = term_block_u3u4[ub_ket].u3();
+        const auto& k_u4 = term_block_u3u4[ub_ket].u4();
+        const size_t base = (ub_bra * n_user_blocks_ + ub_ket) * n_op_words;
+        for (size_t op_id = 0; op_id < n_op_terms; ++op_id)
+        {
+          if (u3::Rho(k_u3, unique_op_terms[op_id].first, b_u3) > 0 &&
+              u4::Eta(k_u4, unique_op_terms[op_id].second, b_u4) > 0)
+          {
+            term_allowed[base + (op_id >> 6)] |=
+                (uint64_t{1} << (op_id & 63u));
+          }
+        }
+      }
+    }
   }
 
   // Parallel selection-rule scan over distribution pairs (bra_dist >= ket_dist)
@@ -241,6 +348,10 @@ void OnDemandHamiltonian::prepare_selection_graph()
     }
     if (tensors1.empty()) continue;
 
+    std::vector<uint64_t> tensors2_op_bits(n_op_words, 0);
+    std::vector<uint8_t> diff_shells;
+    if (!use_shell_bitmask) diff_shells.resize(ket_dist.size(), 0);
+
     for (const auto& [bra_gamma_id, bra_irrep_ids] : bra_gamma_irreps_ids)
     {
       auto bra_gamma = basis_.gamma(bra_gamma_id);
@@ -249,6 +360,54 @@ void OnDemandHamiltonian::prepare_selection_graph()
       {
         if (bra_gamma_id < ket_gamma_id) continue;
         auto ket_gamma = basis_.gamma(ket_gamma_id);
+
+        // Shells where bra_gamma and ket_gamma differ must be acted on by the
+        // tensor (spectator shells act as Identity and require exact equality).
+        uint64_t diff_mask = 0;
+        size_t n_diff = 0;
+        if (!use_shell_bitmask)
+          std::fill(diff_shells.begin(), diff_shells.end(), 0);
+        for (size_t n = 0; n < ket_dist.size(); ++n)
+        {
+          const int bi = bra_dist_to_gamma[n];
+          const int ki = ket_dist_to_gamma[n];
+          bool differs = false;
+          if (bi >= 0 && ki >= 0)
+          {
+            const auto& bg = bra_gamma[bi];
+            const auto& kg = ket_gamma[ki];
+            differs = (bg.su3 != kg.su3 || bg.u4 != kg.u4 ||
+                       bg.alphamax != kg.alphamax);
+          }
+          else if ((bi >= 0) != (ki >= 0))
+          {
+            differs = true;
+          }
+          if (differs)
+          {
+            ++n_diff;
+            if (use_shell_bitmask)
+              diff_mask |= (uint64_t{1} << n);
+            else
+              diff_shells[n] = 1;
+          }
+        }
+        if (n_diff > max_tensor_shells) continue;
+
+        auto spectator_shells_ok = [&](size_t tensor_idx)
+        {
+          if (use_shell_bitmask)
+          {
+            return (diff_mask & ~tensor_shell_mask[tensor_idx]) == 0;
+          }
+          size_t covered = 0;
+          for (const auto& G : tensors_[tensor_idx].Gammas())
+          {
+            const size_t n = static_cast<size_t>(G.shell());
+            if (n < diff_shells.size() && diff_shells[n]) ++covered;
+          }
+          return covered == n_diff;
+        };
 
         auto single_shell_coupling = [&](const auto& G)
         {
@@ -279,16 +438,45 @@ void OnDemandHamiltonian::prepare_selection_graph()
         tensors2.reserve(100);
         for (const auto& i : tensors1)
         {
+          if (!spectator_shells_ok(i)) continue;
           if (all_shells_coupling(tensors_[i])) tensors2.push_back(i);
         }
         if (tensors2.empty()) continue;
 
+        // Union of terminal operator irreps available in tensors2
+        std::fill(tensors2_op_bits.begin(), tensors2_op_bits.end(), 0);
+        for (const auto& i : tensors2)
+        {
+          const size_t off_t = i * n_op_words;
+          for (size_t w = 0; w < n_op_words; ++w)
+          {
+            tensors2_op_bits[w] |= tensor_op_bits[off_t + w];
+          }
+        }
+
         std::vector<std::pair<uint32_t, uint32_t>> irrep_pairs;
         for (const auto& bra_id : bra_irrep_ids)
         {
+          const size_t ub_bra = irrep_user_block_[bra_id];
+          const size_t row_off = ub_bra * n_user_blocks_;
           for (const auto& ket_id : ket_irrep_ids)
           {
             if (bra_id < ket_id) continue;
+            if (n_op_words > 0)
+            {
+              const size_t base =
+                  (row_off + irrep_user_block_[ket_id]) * n_op_words;
+              bool allowed = false;
+              for (size_t w = 0; w < n_op_words; ++w)
+              {
+                if ((tensors2_op_bits[w] & term_allowed[base + w]) != 0)
+                {
+                  allowed = true;
+                  break;
+                }
+              }
+              if (!allowed) continue;
+            }
             irrep_pairs.emplace_back(static_cast<uint32_t>(bra_id),
                                      static_cast<uint32_t>(ket_id));
           }
@@ -1402,6 +1590,227 @@ std::vector<double> OnDemandHamiltonian::elements(
                   MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
   }
 #endif
+
+  if (clear_after_query_) sam::clear();
+  return out;
+}
+
+std::tuple<std::vector<uint32_t>, std::vector<uint32_t>, std::vector<uint32_t>>
+OnDemandHamiltonian::connected_irrep_pairs() const
+{
+  const size_t n = connected_irreps_.size();
+  std::vector<uint32_t> bra_ids(n);
+  std::vector<uint32_t> ket_ids(n);
+  std::vector<uint32_t> block_ids(n);
+  for (size_t ci = 0; ci < n; ++ci)
+  {
+    bra_ids[ci] = connected_irreps_[ci].bra_id;
+    ket_ids[ci] = connected_irreps_[ci].ket_id;
+    block_ids[ci] = connected_irreps_[ci].asm_block_id;
+  }
+  return {std::move(bra_ids), std::move(ket_ids), std::move(block_ids)};
+}
+
+std::vector<double> OnDemandHamiltonian::bilinear_irrep_pairs(
+    const std::vector<uint32_t>& pair_indices,
+    const std::vector<double>& bra_vec,
+    const std::vector<double>& ket_vec)
+{
+  if (bra_vec.size() != dim_ || ket_vec.size() != dim_)
+  {
+    throw std::invalid_argument(
+        "bra_vec and ket_vec must have length dim() in bilinear_irrep_pairs()");
+  }
+  return bilinear_irrep_pairs(pair_indices, bra_vec.data(), ket_vec.data());
+}
+
+std::vector<double> OnDemandHamiltonian::bilinear_irrep_pairs(
+    const std::vector<uint32_t>& pair_indices, const double* bra_vec,
+    const double* ket_vec)
+{
+  const size_t M = pair_indices.size();
+  std::vector<double> out(M, 0.0);
+  if (M == 0 || tensors_.empty() || std::fabs(cgcJ_) == 0.0 || dim_ == 0)
+  {
+    return out;
+  }
+  if (bra_vec == nullptr || ket_vec == nullptr)
+  {
+    throw std::invalid_argument(
+        "Null vector pointer in bilinear_irrep_pairs()");
+  }
+
+  const size_t n_pairs = connected_irreps_.size();
+  struct PairQuery
+  {
+    uint32_t ci;
+    uint32_t query_idx;
+  };
+  std::vector<PairQuery> queries;
+  queries.reserve(M);
+  for (size_t m = 0; m < M; ++m)
+  {
+    const uint32_t ci = pair_indices[m];
+    if (static_cast<size_t>(ci) >= n_pairs)
+    {
+      throw std::out_of_range("pair index out of range in bilinear_irrep_pairs()");
+    }
+    queries.push_back({ci, static_cast<uint32_t>(m)});
+  }
+
+  // Sort by ci (which also orders by asm_block_id) and deduplicate into spans
+  std::sort(queries.begin(), queries.end(),
+            [](const PairQuery& a, const PairQuery& b)
+            {
+              if (a.ci != b.ci) return a.ci < b.ci;
+              return a.query_idx < b.query_idx;
+            });
+
+  struct CiSpan
+  {
+    uint32_t ci;
+    size_t q_begin;
+    size_t q_end;
+  };
+  std::vector<CiSpan> ci_spans;
+  for (size_t q = 0; q < queries.size();)
+  {
+    const uint32_t ci = queries[q].ci;
+    size_t end = q;
+    while (end < queries.size() && queries[end].ci == ci) ++end;
+    ci_spans.push_back({ci, q, end});
+    q = end;
+  }
+
+  std::vector<AsmBlockGroup> groups;
+  for (size_t s = 0; s < ci_spans.size();)
+  {
+    const uint32_t blk = connected_irreps_[ci_spans[s].ci].asm_block_id;
+    size_t end = s;
+    size_t cost = 0;
+    while (end < ci_spans.size() &&
+           connected_irreps_[ci_spans[end].ci].asm_block_id == blk)
+    {
+      const auto& pair = connected_irreps_[ci_spans[end].ci];
+      cost += static_cast<size_t>(irrep_dim_[pair.bra_id]) *
+              static_cast<size_t>(irrep_dim_[pair.ket_id]);
+      ++end;
+    }
+    groups.push_back({blk, s, end, cost});
+    s = end;
+  }
+
+  std::vector<size_t> group_order(groups.size());
+  for (size_t g = 0; g < groups.size(); ++g) group_order[g] = g;
+  std::sort(group_order.begin(), group_order.end(),
+            [&](size_t a, size_t b)
+            { return groups[a].cost > groups[b].cost; });
+
+  std::vector<double> span_vals(ci_spans.size(), 0.0);
+
+  int mpi_rank = 0, mpi_size = 1;
+#ifdef USE_MPI
+  MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
+  MPI_Comm_size(MPI_COMM_WORLD, &mpi_size);
+#endif
+
+#ifdef USE_OPENMP
+#pragma omp parallel
+  {
+    sam::initialize_thread();
+#endif
+    std::vector<double> MEs;
+
+#pragma omp for schedule(dynamic, 1)
+    for (size_t gi = 0; gi < group_order.size(); ++gi)
+    {
+      if (static_cast<int>(gi % static_cast<size_t>(mpi_size)) != mpi_rank)
+      {
+        continue;
+      }
+      const auto& grp = groups[group_order[gi]];
+      g_asm_block = grp.asm_block_id;
+
+      for (size_t s = grp.begin; s < grp.end; ++s)
+      {
+        const uint32_t ci = ci_spans[s].ci;
+        const auto& pair = connected_irreps_[ci];
+        const uint32_t bra_id = pair.bra_id;
+        const uint32_t ket_id = pair.ket_id;
+        const uint64_t bra_off = irrep_offset_[bra_id];
+        const uint64_t ket_off = irrep_offset_[ket_id];
+        const size_t R = irrep_dim_[bra_id];
+        const size_t C = irrep_dim_[ket_id];
+        const bool same_irrep = (bra_id == ket_id);
+
+        compute_irrep_pair_block(ci, MEs);
+
+        double acc = 0.0;
+        const double* b_ptr = bra_vec + bra_off;
+        const double* k_ptr = ket_vec + ket_off;
+        if (!same_irrep)
+        {
+          for (size_t i = 0; i < R; ++i)
+          {
+            const double bi = b_ptr[i];
+            if (bi == 0.0) continue;
+            const double* row_me = MEs.data() + i * C;
+            double row_acc = 0.0;
+            for (size_t j = 0; j < C; ++j)
+            {
+              const double v = row_me[j];
+              if (std::fabs(v) > ME_ZERO_TOL) row_acc += v * k_ptr[j];
+            }
+            acc += bi * row_acc;
+          }
+        }
+        else
+        {
+          // MEs stores only the lower triangle (i >= j)
+          for (size_t i = 0; i < R; ++i)
+          {
+            const double bi = b_ptr[i];
+            const double ki = k_ptr[i];
+            const double* row_me = MEs.data() + i * C;
+            for (size_t j = 0; j < i; ++j)
+            {
+              const double v = row_me[j];
+              if (std::fabs(v) > ME_ZERO_TOL)
+              {
+                acc += (bi * k_ptr[j] + b_ptr[j] * ki) * v;
+              }
+            }
+            const double vd = row_me[i];
+            if (std::fabs(vd) > ME_ZERO_TOL) acc += bi * ki * vd;
+          }
+        }
+        span_vals[s] = acc;
+      }
+    }
+
+    g_asm_block = 0xFFFFFFFFu;
+#ifdef USE_OPENMP
+    sam::finalize_thread();
+  }
+#endif
+
+#ifdef USE_MPI
+  if (mpi_size > 1)
+  {
+    MPI_Allreduce(MPI_IN_PLACE, span_vals.data(),
+                  static_cast<int>(span_vals.size()), MPI_DOUBLE, MPI_SUM,
+                  MPI_COMM_WORLD);
+  }
+#endif
+
+  for (size_t s = 0; s < ci_spans.size(); ++s)
+  {
+    const double val = span_vals[s];
+    for (size_t q = ci_spans[s].q_begin; q < ci_spans[s].q_end; ++q)
+    {
+      out[queries[q].query_idx] = val;
+    }
+  }
 
   if (clear_after_query_) sam::clear();
   return out;
