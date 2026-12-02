@@ -618,6 +618,8 @@ namespace U3xU4
                   const U3xU4::ManyNucleonBasis& bras,
                   const U3xU4::ManyNucleonBasis& kets,
                   const U3xU4::Table_gelfand& gelfand_labels);
+
+    friend class OnDemandHamiltonian;
   };
 
   // class for unifying 2 irreps wrt to their shells:
