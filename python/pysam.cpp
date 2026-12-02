@@ -72,6 +72,11 @@
 //                                 (rows, cols, vals) 1-D NumPy arrays
 //      rows(states)               (row_ptr, col_idx, values) CSR NumPy arrays
 //      elements(rows, cols)       1-D float64 NumPy array of H[rows[m], cols[m]]
+//      irrep_offsets()            1-D uint64 NumPy array (length n_irreps + 1)
+//      irrep_terminal_blocks()    1-D uint32 NumPy array (length n_irreps)
+//      connected_irrep_pairs()    (bra_ids, ket_ids, block_ids) uint32 arrays
+//      bilinear_irrep_pairs(pair_indices, bra_vec, ket_vec)
+//                                 1-D float64 NumPy array of block contractions
 // ============================================================================
 
 #include <pybind11/numpy.h>
@@ -888,6 +893,90 @@ PYBIND11_MODULE(sam, m)
               },
               py::arg("rows"), py::arg("cols"),
               "Return 1-D float64 NumPy array of H[rows[m], cols[m]].")
+          .def(
+              "irrep_offsets",
+              [](const U3xU4::OnDemandHamiltonian& self)
+              {
+                auto copy = self.irrep_offsets();
+                return vec_to_numpy(std::move(copy));
+              },
+              "Return 1-D uint64 NumPy array of basis-irrep state offsets "
+              "(length n_irreps + 1).")
+          .def(
+              "irrep_terminal_blocks",
+              [](const U3xU4::OnDemandHamiltonian& self)
+              {
+                auto copy = self.irrep_terminal_blocks();
+                return vec_to_numpy(std::move(copy));
+              },
+              "Return 1-D uint32 NumPy array mapping each basis irrep to its "
+              "terminal-irrep block index.")
+          .def(
+              "connected_irrep_pairs",
+              [](const U3xU4::OnDemandHamiltonian& self)
+              {
+                std::vector<uint32_t> bra_ids;
+                std::vector<uint32_t> ket_ids;
+                std::vector<uint32_t> block_ids;
+                {
+                  py::gil_scoped_release release;
+                  std::tie(bra_ids, ket_ids, block_ids) =
+                      self.connected_irrep_pairs();
+                }
+                return py::make_tuple(vec_to_numpy(std::move(bra_ids)),
+                                      vec_to_numpy(std::move(ket_ids)),
+                                      vec_to_numpy(std::move(block_ids)));
+              },
+              "Return (bra_ids, ket_ids, block_ids) 1-D uint32 NumPy arrays "
+              "for all canonical lower-triangle symmetry-allowed irrep pairs.")
+          .def(
+              "bilinear_irrep_pairs",
+              [](U3xU4::OnDemandHamiltonian& self,
+                 py::array_t<int64_t,
+                             py::array::c_style | py::array::forcecast>
+                     pair_indices_arr,
+                 py::array_t<double,
+                             py::array::c_style | py::array::forcecast>
+                     bra_arr,
+                 py::array_t<double,
+                             py::array::c_style | py::array::forcecast>
+                     ket_arr)
+              {
+                require_init();
+                if (static_cast<size_t>(bra_arr.size()) != self.dim() ||
+                    static_cast<size_t>(ket_arr.size()) != self.dim())
+                {
+                  throw std::invalid_argument(
+                      "bra_vec and ket_vec must have length dim()");
+                }
+                const size_t m = static_cast<size_t>(pair_indices_arr.size());
+                const size_t n_pairs = self.n_connected_irrep_pairs();
+                const int64_t* p_ptr = pair_indices_arr.data();
+                std::vector<uint32_t> pair_indices(m);
+                for (size_t k = 0; k < m; ++k)
+                {
+                  if (p_ptr[k] < 0 ||
+                      static_cast<size_t>(p_ptr[k]) >= n_pairs)
+                  {
+                    throw std::out_of_range(
+                        "pair index out of range in bilinear_irrep_pairs()");
+                  }
+                  pair_indices[k] = static_cast<uint32_t>(p_ptr[k]);
+                }
+                const double* bra_ptr = bra_arr.data();
+                const double* ket_ptr = ket_arr.data();
+                std::vector<double> vals;
+                {
+                  py::gil_scoped_release release;
+                  vals = self.bilinear_irrep_pairs(pair_indices, bra_ptr,
+                                                   ket_ptr);
+                }
+                return vec_to_numpy(std::move(vals));
+              },
+              py::arg("pair_indices"), py::arg("bra_vec"), py::arg("ket_vec"),
+              "Return 1-D float64 NumPy array of bilinear contractions "
+              "bra_vec[bra]^T H^(ci) ket_vec[ket] for the requested connected "
+              "irrep-pair indices.")
           .def("__repr__",
                [](const U3xU4::OnDemandHamiltonian& self)
                {
