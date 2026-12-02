@@ -558,6 +558,13 @@ namespace U3xU4
                                    std::vector<size_t>& irrep_ids);
   
   public:
+    // get nucleon counts and model space parameters
+    int A() const { return A_; }
+    int Z() const { return (A_ - MMT_) / 2; }
+    int N() const { return (A_ + MMT_) / 2; }
+    int Nmax() const { return Nmax_; }
+    int quanta0hw() const { return quanta_0hw; }
+
     // get twice angular momentum
     int JJ() const { return static_cast<int>(JJ_); }
 
@@ -571,7 +578,7 @@ namespace U3xU4
     int maxShell() const { return nmax_; }
 
     // determine if this model space is truncated
-    bool isTruncated() { return !hw_subspaces_.empty(); }
+    bool isTruncated() const { return !hw_subspaces_.empty(); }
 
     // perform decomposition to LL,SS,TT
     // std::vector<std::vector<std::array<int,6>>> decomposition() const;
