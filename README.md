@@ -29,6 +29,7 @@ make -j 8           # Compiles lib/libsam.a and all programs in app/
 make -j 8 lib       # Compiles only lib/libsam.a
 make -j 8 apps      # Compiles only the programs in app/ -> bin/tutorial, bin/work
 make -j 8 test      # Builds and runs the regression tests in test/
+make python         # Builds the Python extension (python/sam.so)
 make clean          # Cleans build artifacts
 make distclean      # Resets to pristine state
 ```
@@ -70,6 +71,7 @@ Run `./config/configure.sh --help` for available options:
 - `app/tutorial/` — Example programs shipped with SAM (spectra, observables, operator expansions, tensors), built into `bin/tutorial/`; see [app/tutorial/README.md](app/tutorial/README.md). Copy one into `app/work/` to change it.
 - `app/work/` — Your own programs, built into `bin/work/`. Created by `make config` and ignored by git, so it can be a git repository of your own (see [app/tutorial/README.md](app/tutorial/README.md)).
 - `config/` — Configuration script and the data release definition (`config/data_release/`: README, checksums, download script).
+- `python/` — Optional `pybind11` Python extension (`pysam.cpp`, `Makefile` -> `python/sam.so`), built with `make python`.
 - `test/` — Regression tests run by `make test` (see [test/README.md](test/README.md)).
 - `utils/` — Self-contained numerical utilities (CSRMatrix, Spectra eigensolver, compatibility forwarding to `u3lib/utils`).
 - `data/` — Data directory (or a link to it): operator expansions, interaction matrix elements, tensor decompositions and precomputed databases. Not tracked by git.
