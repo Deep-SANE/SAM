@@ -46,6 +46,15 @@ namespace HO
     return static_cast<int>(lowestConfiguration(Z, N).size()) - 1;
   }
 
+  int quanta0hw(int Z, int N)
+  {
+    const auto config = lowestConfiguration(Z, N);
+    int quanta = 0;
+    for (size_t n = 0; n < config.size(); n++)
+      quanta += static_cast<int>(n) * config[n];
+    return quanta;
+  }
+
   /////////////// DETERMINING OSCILLATOR STRENGTH ///////////////
   double oscilatorLength2(int hw, int mmt)
   {

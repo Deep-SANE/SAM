@@ -19,6 +19,11 @@ namespace HO
   // Highest shell occupied in lowestConfiguration(Z, N).
   int valenceShell(int Z, int N);
 
+  // Total HO quanta of lowestConfiguration(Z, N): the 0hw quanta. Two nuclei
+  // whose spaces must hold the same quanta (e.g. the initial and final nuclei
+  // of a beta decay) need Nmax that differ by the difference of these.
+  int quanta0hw(int Z, int N);
+
   /////////////// DETERMINING OSCILLATOR STRENGTH ///////////////
   
   // mmt = 1 for neutron, -1 for proton
