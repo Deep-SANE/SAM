@@ -47,6 +47,11 @@ interaction.
 `WavefunctionAnalyzer` and `ObservablesJT` must use the same nucleus, Nmax,
 hw, Hamiltonian and truncation as the `MatrixOperatorJT` run that saved the
 eigenpairs.
+For a transition between two nuclei, `ObservablesJT` takes the target at the
+Nmax that holds the same HO quanta as the initial space, and prints it: the
+same Nmax when both nuclei have the same lowest configuration quanta
+(6He -> 6Li), one less for 6He -> 6H, whose lowest configuration has one
+quantum more.
 
 ## The basis
 
