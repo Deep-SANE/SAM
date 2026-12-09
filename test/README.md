@@ -24,6 +24,17 @@ any program crashes.
 Each test program is a copy of an example program in `app/tutorial/`, using the same
 examples, with the numbers they produce added as checks.
 
+The basis:
+
+- `test_basis_dimensions.cpp`: 14Be (J = 0) and 15C (J = 1/2), whose
+  neutrons reach the sd shell, at Nmax = 0, 1, 2. Nmax counts the quanta
+  above the lowest configuration with protons and neutrons each filling
+  their own shells (0hw quanta 12, valence shell sd, so maxShell = 2 + Nmax),
+  and the dimensions equal those of the physical Nmax space counted
+  independently in the M scheme: 18, 288, 3296 for 14Be and 8, 213, 3148 for
+  15C. Filling the A nucleons together would leave no state below Nmax = 2
+  in 14Be and Nmax = 1 in 15C.
+
 Single-shell tensors:
 
 - `test_singleshelltensors_decomposition_phys.cpp` (from `app/tutorial/U3xU4SingleShellTensorsDecomposition_Phys.cpp`):
