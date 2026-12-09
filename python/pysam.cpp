@@ -19,8 +19,10 @@
 //    data_dir()                   path to the SAM operator data directory
 //    mpi_rank()                   current MPI rank (0 in single-process runs)
 //    mpi_size()                   total number of MPI ranks
+//    isospin_subspaces(Nmax, TT)  list of hw_subspace keeping only TT in each
+//                                 hw excitation (empty for TT < 0)
 //    target_isospin_subspaces(Nmax, TT)
-//                                 list of hw_subspace filtering each hw to TT
+//                                 the same (older name, kept for scripts)
 //    matrix_CSR(basis, interaction=..., hw=20, lawson=0.0)
 //                                 full (lower-triangle) CSR matrix as NumPy arrays
 //
@@ -47,10 +49,11 @@
 //    ManyNucleonBasis             U(3)xU(4) many-nucleon basis
 //      ManyNucleonBasis(N, Z, Nmax, JJ)
 //      ManyNucleonBasis(N, Z, Nmax, JJ, hw_subspaces)
-//      ManyNucleonBasis(N, Z, Nmax, JJ, TT)
+//      ManyNucleonBasis(N, Z, Nmax, JJ, TT)  only T = TT/2 (TT >= |N - Z|)
 //      construct()                build distributions, gammas, omegas, labels
 //      dim()                      total number of many-body basis states
 //      A(), Z(), N(), Nmax(), JJ(), MMT()
+//      TT()                       2T kept in every hw excitation, or -1
 //      valenceShell(), maxShell(), quanta0hw(), isTruncated()
 //      n_irreps()                 number of U(3)xU(4) irreps in the basis
 //      irrep(irrep_id, pad=False) get single Irrep (optionally padded to D)
@@ -203,15 +206,7 @@ void check_padding(const U3xU4::ManyNucleonBasis::Irrep& irr,
 
 std::vector<U3xU4::hw_subspace> make_target_isospin_subspaces(int Nmax, int TT)
 {
-  std::vector<U3xU4::hw_subspace> subs;
-  if (TT < 0) return subs;
-  for (int n = Nmax % 2; n <= Nmax; n += 2)
-  {
-    subs.emplace_back(static_cast<HO::qn_t>(n), u3::irreps{}, u4::irreps{},
-                      std::vector<HO::qn_t>{},
-                      std::vector<HO::qn_t>{static_cast<HO::qn_t>(TT)});
-  }
-  return subs;
+  return U3xU4::isospin_subspaces(Nmax, TT);
 }
 
 struct StateRecord
@@ -445,6 +440,10 @@ PYBIND11_MODULE(sam, m)
         return size;
       },
       "Return the number of MPI ranks.");
+  m.def("isospin_subspaces", &U3xU4::isospin_subspaces, py::arg("Nmax"),
+        py::arg("TT"),
+        "hw_subspace list keeping only doubled isospin TT in each hw "
+        "excitation Nmax % 2, ..., Nmax (empty for TT < 0).");
   m.def("target_isospin_subspaces", &make_target_isospin_subspaces,
         py::arg("Nmax"), py::arg("TT"),
         "Build hw_subspace list filtering each hw in 0..Nmax to doubled "
@@ -658,19 +657,9 @@ PYBIND11_MODULE(sam, m)
                         const std::vector<U3xU4::hw_subspace>&>(),
                py::arg("N"), py::arg("Z"), py::arg("Nmax"), py::arg("JJ"),
                py::arg("hw_subspaces"))
-          .def(py::init(
-                   [](int N, int Z, int Nmax, int JJ, int TT)
-                   {
-                     if (TT >= 0)
-                     {
-                       return U3xU4::ManyNucleonBasis(
-                           N, Z, Nmax, JJ,
-                           make_target_isospin_subspaces(Nmax, TT));
-                     }
-                     return U3xU4::ManyNucleonBasis(N, Z, Nmax, JJ);
-                   }),
-               py::arg("N"), py::arg("Z"), py::arg("Nmax"), py::arg("JJ"),
-               py::arg("TT"))
+          .def(py::init<int, int, int, int, int>(), py::arg("N"),
+               py::arg("Z"), py::arg("Nmax"), py::arg("JJ"), py::arg("TT"),
+               "Basis of good isospin: only T = TT/2 in every hw excitation.")
           .def(
               "construct",
               [](U3xU4::ManyNucleonBasis& self)
@@ -688,6 +677,7 @@ PYBIND11_MODULE(sam, m)
           .def("Nmax", &U3xU4::ManyNucleonBasis::Nmax)
           .def("JJ", &U3xU4::ManyNucleonBasis::JJ)
           .def("MMT", &U3xU4::ManyNucleonBasis::MMT)
+          .def("TT", &U3xU4::ManyNucleonBasis::TT)
           .def("valenceShell", &U3xU4::ManyNucleonBasis::valenceShell)
           .def("maxShell", &U3xU4::ManyNucleonBasis::maxShell)
           .def("quanta0hw", &U3xU4::ManyNucleonBasis::quanta0hw)
