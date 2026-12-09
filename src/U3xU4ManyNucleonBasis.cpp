@@ -465,31 +465,25 @@ namespace U3xU4
     // shell configurations for all subspaces:
     std::vector<std::set<ShellConfig>> subspaces_configs(Nmax_ + 1);
 
-    // (1) generate the (unique) shell configuration for 0hw:
-
-    ShellConfig v0hw_config;
+    // (1) the (unique) 0hw shell configuration: protons and neutrons each
+    // fill their lowest shells, (n+1)(n+2) per shell. Filling A nucleons
+    // 2(n+1)(n+2) per shell instead undercounts the 0hw quanta when one
+    // species overflows the shells the other leaves (e.g. 14Be, 15C): the
+    // lowest Nhw subspaces then have no state with T >= |M_T|, and Nmax is
+    // shifted from the physical one.
 
     assert(A_ > 0);
 
-    int nParticlesLeft = A_;
-    int n = 0; // shell index
+    ShellConfig v0hw_config;
     quanta_0hw = 0;
-
-    while (nParticlesLeft > 0)
+    const auto lowest = HO::lowestConfiguration(Z(), N());
+    for (size_t shell = 0; shell < lowest.size(); shell++)
     {
-      // number of nucleons that can fit into nth HO shell:
-      int N = 2 * (n + 1) * (n + 2);
-
-      auto place = std::min(nParticlesLeft, N);
-      assert(place > 0);
-
-      quanta_0hw += n * place;
-      v0hw_config.push_back(place);
-      nParticlesLeft -= place;
-      n++;
+      v0hw_config.push_back(lowest[shell]);
+      quanta_0hw += shell * lowest[shell];
     }
 
-    n--; // n: last occuppied shell for 0hw subspace
+    int n = static_cast<int>(lowest.size()) - 1; // last occupied shell for 0hw
     assert(n >= 0);
 
     n0max_ = n;
