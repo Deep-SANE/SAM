@@ -15,7 +15,15 @@
 // physical Nmax space counted independently in the M scheme (proton x
 // neutron Slater determinants with Q - Q0 <= Nmax of the parity of Nmax,
 // dim_J = D(M = J) - D(M = J + 1)).
+//
+// The constructor of good isospin, ManyNucleonBasis(N, Z, Nmax, JJ, TT),
+// keeps only T = TT/2 in every Nhw excitation. Checked for 40Ca (T = 0) and
+// 42Ca (T = 1), J = 0, at Nmax = 0, 2, 4: the same dimension as the basis with
+// the hw_subspace list written out (TT only in every excitation), and the
+// reference dimensions 1, 176, 167725 and 4, 11559, 9500780; TT() and
+// isTruncated(); and the error for 2T < |N - Z| or 2T of the wrong parity.
 
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -70,6 +78,68 @@ int main(int argc, char* argv[])
       }
     });
   }
+
+  struct Isotope
+  {
+    std::string name;
+    int Z, N, TT;
+    std::vector<size_t> dims; // fixed T, at Nmax = 0, 2, 4
+  };
+
+  for (const auto& x : std::vector<Isotope>{
+         {"40Ca, J = 0, T = 0", 20, 20, 0, {1, 176, 167725}},
+         {"42Ca, J = 0, T = 1", 20, 22, 2, {4, 11559, 9500780}}})
+  {
+    suite.run(x.name + ": the TT constructor at Nmax = 0, 2, 4", [&]
+    {
+      for (int Nmax = 0; Nmax <= 4; Nmax += 2)
+      {
+        const std::string at = ", Nmax = " + std::to_string(Nmax);
+
+        U3xU4::ManyNucleonBasis basis(x.N, x.Z, Nmax, 0, x.TT);
+        basis.construct();
+
+        // the same truncation with the subspaces written out
+        std::vector<U3xU4::hw_subspace> subspaces;
+        for (int n = Nmax % 2; n <= Nmax; n += 2)
+          subspaces.emplace_back(
+              n, u3::irreps{}, u4::irreps{}, std::vector<HO::qn_t>{},
+              std::vector<HO::qn_t>{static_cast<HO::qn_t>(x.TT)});
+        U3xU4::ManyNucleonBasis by_hand(x.N, x.Z, Nmax, 0, subspaces);
+        by_hand.construct();
+
+        test::require(basis.TT() == x.TT, "TT()" + at);
+        test::require(basis.isTruncated(), "isTruncated()" + at);
+        test::require(basis.dim() == by_hand.dim(),
+                      "dimension equal to the written-out subspaces" + at);
+        test::require(basis.dim() == x.dims[Nmax / 2],
+                      "dimension" + at + ": got " +
+                      std::to_string(basis.dim()) + ", expected " +
+                      std::to_string(x.dims[Nmax / 2]));
+      }
+
+      U3xU4::ManyNucleonBasis all_T(x.N, x.Z, 0, 0);
+      test::require(all_T.TT() == -1, "TT() = -1 without the TT constructor");
+    });
+  }
+
+  suite.run("TT constructor: 2T < |N - Z| or of the wrong parity is an error",
+            [&]
+  {
+    for (int TT : {0, 1, 3, -1}) // 42Ca: 2T = 2, 4, ... only
+    {
+      bool thrown = false;
+      try
+      {
+        U3xU4::ManyNucleonBasis basis(22, 20, 0, 0, TT);
+      }
+      catch (const std::invalid_argument&)
+      {
+        thrown = true;
+      }
+      test::require(thrown, "2T = " + std::to_string(TT) + " rejected");
+    }
+  });
 
   sam::finalize();
   return suite.result();

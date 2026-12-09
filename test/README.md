@@ -33,7 +33,11 @@ The basis:
   and the dimensions equal those of the physical Nmax space counted
   independently in the M scheme: 18, 288, 3296 for 14Be and 8, 213, 3148 for
   15C. Filling the A nucleons together would leave no state below Nmax = 2
-  in 14Be and Nmax = 1 in 15C.
+  in 14Be and Nmax = 1 in 15C. Also the constructor of good isospin,
+  `ManyNucleonBasis(N, Z, Nmax, JJ, TT)`, for 40Ca (T = 0) and 42Ca (T = 1),
+  J = 0, at Nmax = 0, 2, 4: the same dimension as the `hw_subspace` list
+  written out, the reference dimensions 1, 176, 167725 and 4, 11559,
+  9500780, `TT()`, `isTruncated()`, and the error for an impossible 2T.
 
 Single-shell tensors:
 
