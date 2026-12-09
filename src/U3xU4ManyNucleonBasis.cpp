@@ -2,10 +2,12 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iterator>
 #include <ranges>
 #include <set>
 #include <span>
+#include <string>
 #include <tuple>
 #include <stdexcept>
 #include <utility>
@@ -415,6 +417,17 @@ namespace U3xU4
     return basis_.irreps_[irrep_id].offset;
   }
 
+  std::vector<hw_subspace> isospin_subspaces(int Nmax, int TT)
+  {
+    std::vector<hw_subspace> subspaces;
+    if (TT < 0) return subspaces;
+    for (int n = Nmax % 2; n <= Nmax; n += 2)
+      subspaces.emplace_back(n, u3::irreps{}, u4::irreps{},
+                             std::vector<HO::qn_t>{},
+                             std::vector<HO::qn_t>{static_cast<HO::qn_t>(TT)});
+    return subspaces;
+  }
+
   // **** ManyNucleonBasis ****
 
   ManyNucleonBasis::ManyNucleonBasis(int N, int Z, int Nmax, int JJ)
@@ -436,6 +449,19 @@ namespace U3xU4
         dim_(0),
         hw_subspaces_(hw_subspaces)
   { }
+
+  ManyNucleonBasis::ManyNucleonBasis(int N, int Z, int Nmax, int JJ, int TT)
+      : ManyNucleonBasis(N, Z, Nmax, JJ, isospin_subspaces(Nmax, TT))
+  {
+    // T >= |M_T| = |N - Z|/2, and 2T has the parity of 2M_T
+    if (TT < std::abs(N - Z) || (TT - (N - Z)) % 2 != 0)
+      throw std::invalid_argument(
+          "Sorry, 2T = " + std::to_string(TT) + " is not possible for N = " +
+          std::to_string(N) + ", Z = " + std::to_string(Z) +
+          ": 2T must be at least |N - Z| = " + std::to_string(std::abs(N - Z)) +
+          " and have the same parity");
+    TT_ = TT;
+  }
 
   void ManyNucleonBasis::construct()
   {

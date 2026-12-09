@@ -87,6 +87,11 @@ namespace U3xU4
     void print_to_file(std::ostream& os) const;
   };
 
+  // the sub model spaces that keep only isospin T = TT/2 in every Nhw
+  // excitation n = Nmax % 2, Nmax % 2 + 2, ..., Nmax; empty (no selection)
+  // for TT < 0
+  std::vector<hw_subspace> isospin_subspaces(int Nmax, int TT);
+
   /**
    * Class that represents the many nucleon basis.
    */
@@ -176,6 +181,20 @@ namespace U3xU4
      */
     ManyNucleonBasis(int N, int Z, int Nmax, int JJ,
                      const std::vector<hw_subspace>& hw_subspaces);
+
+    /**
+     * Constructor for a basis of good isospin: keeps only T = TT/2 in every
+     * Nhw excitation (isospin_subspaces(Nmax, TT)). The basis is truncated
+     * (isTruncated() is true).
+     *
+     * @param N Number of neutrons.
+     * @param Z Number of protons.
+     * @param Nmax Nmax parameter.
+     * @param JJ Total angular momemtum J multiplied by 2.
+     * @param TT Isospin T multiplied by 2; TT >= |N - Z|, with the parity
+     *           of N - Z (std::invalid_argument otherwise).
+     */
+    ManyNucleonBasis(int N, int Z, int Nmax, int JJ, int TT);
 
     /**
      * Basis construction.
@@ -334,6 +353,8 @@ namespace U3xU4
     // (6) sub-model spaces:
 
     std::vector<hw_subspace> hw_subspaces_;
+
+    int TT_ = -1; // twice the isospin kept in every subspace; -1: not fixed
 
     // (7) grouping ID's into distribution spaces
 
@@ -579,6 +600,10 @@ namespace U3xU4
 
     // determine if this model space is truncated
     bool isTruncated() const { return !hw_subspaces_.empty(); }
+
+    // get twice the isospin kept in every Nhw excitation (the TT
+    // constructor); -1 when T is not fixed this way
+    int TT() const { return TT_; }
 
     // perform decomposition to LL,SS,TT
     // std::vector<std::vector<std::array<int,6>>> decomposition() const;
