@@ -11,7 +11,7 @@ namespace JT
       : name_(name), N_(N), Z_(Z), hw_(hw), Nmax_(Nmax), 
         HO_labels_(HO_labels), gelfand_labels_(gelfand_labels)
   {
-    valenceShell_ = HO::valenceShell(N + Z);
+    valenceShell_ = HO::valenceShell(Z, N);
     maxShell_ = valenceShell_ + Nmax_;
     Lawson = 100.0;
 
