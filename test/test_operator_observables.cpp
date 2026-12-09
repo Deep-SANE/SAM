@@ -46,6 +46,15 @@
 //     mu, so sum_f |GT-|^2 - sum_f |GT+|^2 = N - Z = 2 per column.
 //   - FermiPlus and GamowTellerPlus from 6Li to 6He are the transposes of
 //     FermiMinus and GamowTellerMinus from 6He to 6Li.
+//   - FermiMinus and GamowTellerMinus from 6H to 6He are the transposes of
+//     FermiPlus and GamowTellerPlus from 6He to 6H: the 6He space needs one
+//     shell more than 6H's, which the operator must keep.
+// In a transition the final nucleus is taken at the Nmax that holds the
+// quanta of the initial space, Nmax + Q0(initial) - Q0(final), with Q0 the
+// 0hw quanta: Fermi and Gamow-Teller keep the quanta. 6H (Q0 = 3: s^1 for the
+// proton, s^2 p^3 for the neutrons) has one quantum more than 6He (Q0 = 2), so
+// 6He at Nmax = 2 goes to 6H at Nmax = 1, and 6He at Nmax = 0 has no 6H
+// partner: every T_+ and GT+ strength is zero there.
 // Before the isovector part was kept, Radius_p and Radius_n were both half of
 // Radius, and the 6He E2 came from the neutrons.
 //
@@ -143,7 +152,8 @@ namespace
     int Z, N, JJ;
   };
 
-  // the matrix of a one-body operator from kets to bras; also returns the
+  // the matrix of a one-body operator from the initial nucleus i at Nmax to
+  // the final nucleus f at the Nmax with the same quanta; also returns the
   // labels of both bases
   struct Rectangular
   {
@@ -154,10 +164,14 @@ namespace
   Rectangular matrix(const std::string& name, const Nucleus& f,
                      const Nucleus& i, int Nmax)
   {
-    U3xU4::ManyNucleonBasis bras(f.N, f.Z, Nmax, f.JJ),
-                            kets(i.N, i.Z, Nmax, i.JJ);
-    bras.construct();
+    // the final space holds the quanta of the initial one (see the top)
+    const int Nmax_f = Nmax + HO::quanta0hw(i.Z, i.N) - HO::quanta0hw(f.Z, f.N);
+    U3xU4::ManyNucleonBasis kets(i.N, i.Z, Nmax, i.JJ);
     kets.construct();
+    if (Nmax_f < 0) return {{}, {}, labels(kets)}; // no final state: zero
+
+    U3xU4::ManyNucleonBasis bras(f.N, f.Z, Nmax_f, f.JJ);
+    bras.construct();
     int maxShell = std::max(bras.maxShell(), kets.maxShell());
     HO::Table_nljmjmt HO_labels(maxShell);
     U3xU4::Table_gelfand gelfand_labels(maxShell);
@@ -477,6 +491,30 @@ int main(int argc, char* argv[])
       for (const auto& [ij, v] : down.e) size = std::max(size, std::fabs(v));
       test::near(largest, 0.0, plus + " - " + minus + "^T", 1e-10, 0);
       test::require(size > 0.1, minus + " should not vanish");
+    }
+  });
+
+  suite.run("FermiMinus, GamowTellerMinus 6H -> 6He = transposes of "
+            "FermiPlus, GamowTellerPlus 6He -> 6H, 6He at Nmax = 2", [&]
+  {
+    for (const auto& [plus, minus, H6] :
+         std::vector<std::tuple<std::string, std::string, Nucleus>>{
+           {"FermiPlus", "FermiMinus", H6_J0},
+           {"GamowTellerPlus", "GamowTellerMinus", H6_J1}})
+    {
+      // 6He at Nmax = 2 <-> 6H at Nmax = 1 (one quantum more in its 0hw)
+      auto up = matrix(plus, H6, He6, 2), down = matrix(minus, He6, H6, 1);
+      test::require(up.bras.size() == down.kets.size() &&
+                    up.kets.size() == down.bras.size(),
+                    minus + ": 6H at Nmax = 1 and 6He at Nmax = 2 both ways");
+      Entries difference = down.e;
+      for (const auto& [ij, v] : up.e) difference[{ij.second, ij.first}] -= v;
+      double largest = 0, size = 0;
+      for (const auto& [ij, v] : difference)
+        largest = std::max(largest, std::fabs(v));
+      for (const auto& [ij, v] : up.e) size = std::max(size, std::fabs(v));
+      test::near(largest, 0.0, minus + " - " + plus + "^T", 1e-10, 0);
+      test::require(size > 0.1, plus + " should not vanish");
     }
   });
 

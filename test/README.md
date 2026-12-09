@@ -102,7 +102,13 @@ Operator matrices (`JT::Operator::matrix_CSR`):
   and `FermiPlus` gives T(T+1) - 2 in 6H, each to a single state with the
   same L, S and T. Gamow-Teller: the Ikeda sum rule S_- - S_+ = 3(N - Z)
   holds for every 6He state (6Li and 6H, J = 1). `FermiPlus` and
-  `GamowTellerPlus` from 6Li to 6He are the transposes of the Minus ones.
+  `GamowTellerPlus` from 6Li to 6He are the transposes of the Minus ones,
+  and `FermiMinus` and `GamowTellerMinus` from 6H to 6He the transposes of
+  the Plus ones from 6He to 6H. The final nucleus is taken at the Nmax that
+  holds the quanta of the initial space, Nmax + Q0(initial) - Q0(final): 6H
+  has one quantum more in its lowest configuration than 6He, so 6He at
+  Nmax = 2 goes to 6H at Nmax = 1, and at Nmax = 0 has no 6H partner (zero
+  T_+ and GT+ strength).
 - `test_operator_hamiltonian.cpp`: "Hamiltonian with N2LO_opt_bare" at
   hw = 20 MeV and Nmax = 4 for 4He (J = 0), 6Li (J = 1) and 6He (J = 0): the
   five lowest eigenvalues and the ground-state U(3) and U(4) probabilities in
