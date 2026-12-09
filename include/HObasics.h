@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 #include <GlobalConstants.h>
 
@@ -8,6 +9,15 @@ namespace HO
 {
   /////////////// DETERMINING VALENCE SHELL ///////////////
   int valenceShell(int A);
+
+  // Lowest HO configuration of Z protons and N neutrons, each species filled
+  // on its own, (n+1)(n+2) per shell: element n is the number of nucleons
+  // (protons + neutrons) in shell n. It is the reference of Nmax: its total
+  // quanta are the 0hw quanta, its last shell the valence shell.
+  std::vector<int> lowestConfiguration(int Z, int N);
+
+  // Highest shell occupied in lowestConfiguration(Z, N).
+  int valenceShell(int Z, int N);
 
   /////////////// DETERMINING OSCILLATOR STRENGTH ///////////////
   

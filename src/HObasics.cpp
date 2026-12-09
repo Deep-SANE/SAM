@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -24,6 +25,25 @@ namespace HO
       shell++;
     }
     return shell - 1;
+  }
+
+  std::vector<int> lowestConfiguration(int Z, int N)
+  {
+    std::vector<int> config;
+    for (int left : {Z, N}) // protons, then neutrons
+      for (int n = 0; left > 0; n++)
+      {
+        int place = std::min(left, (n + 1) * (n + 2));
+        if (static_cast<int>(config.size()) <= n) config.resize(n + 1, 0);
+        config[n] += place;
+        left -= place;
+      }
+    return config;
+  }
+
+  int valenceShell(int Z, int N)
+  {
+    return static_cast<int>(lowestConfiguration(Z, N).size()) - 1;
   }
 
   /////////////// DETERMINING OSCILLATOR STRENGTH ///////////////
