@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -13,6 +14,13 @@
 
 namespace JT
 {
+  namespace jscheme
+  {
+    struct ExpandConfig;
+    class JSchemeProvider;
+    struct ShellQuadTask;
+  } // namespace jscheme
+
   class TwoBodyOperator
   {
   private:
@@ -166,6 +174,27 @@ namespace JT
 
     // helper to scale strength of tensors for Kinetic and Rrel
     void scaleStrengths(U3xU4::MultiShellTensors_phys& tensors) const;
+
+    // Helpers for the J-scheme shell-quadruple expansion pipeline
+    // (implemented in TwoBodyOperatorJT_expand.cpp).
+    void load_tbme_if_needed();
+    void release_tbme();
+    std::unique_ptr<jscheme::JSchemeProvider> make_jscheme_provider() const;
+    jscheme::ExpandConfig make_jscheme_config(bool discovery) const;
+    std::vector<jscheme::ShellQuadTask> build_jscheme_tasks(
+        const std::vector<std::array<int, 4>>& all_na_nb_nc_nd,
+        const std::vector<std::vector<std::vector<int>>>& all_inverse,
+        const std::vector<std::vector<int>>& all_phase) const;
+    void run_jscheme_openmp(
+        const std::vector<jscheme::ShellQuadTask>& tasks,
+        bool discovery, bool profile,
+        double wall_start, double wall_enum,
+        U3xU4::MultiShellTensors_phys& out) const;
+    void run_jscheme_mpi_to_rankfile(
+        std::vector<jscheme::ShellQuadTask>& tasks,
+        const std::string& filename, const char* tag,
+        bool discovery, bool profile,
+        double wall_start, double wall_enum) const;
 
   public:
     // Expand into a sum of U3xU4::TwoBodyMultiShellTensors
