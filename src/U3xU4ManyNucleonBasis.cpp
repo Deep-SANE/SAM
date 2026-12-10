@@ -750,7 +750,7 @@ namespace U3xU4
   }
 
   void ManyNucleonBasis::generate_single_shell_gamma_elements(
-      int n, int A, std::vector<GammaElement>& gamma_elements)
+      int n, int A, std::vector<GammaElement>& gamma_elements, int TT_min)
   {
     std::vector<u4::irrep> u4_irreps;
     generate_U4_irreps(n, A, u4_irreps);
@@ -763,6 +763,16 @@ namespace U3xU4
 
     for (auto u4 : u4_irreps)
     {
+      // a U(4) irrep that cannot reach 2T = TT_min never ends in a state of
+      // the target isospin: skip it before the (expensive) U(N) reduction
+      if (TT_min > 0)
+      {
+        int TT_max = 0;
+        for (const auto& labels : u4::physicalBasis(u4))
+          TT_max = std::max<int>(TT_max, labels.TT());
+        if (TT_max < TT_min) continue;
+      }
+
       gen.reduceU4(u4, N);
       auto res = gen.irreps();
 
@@ -777,8 +787,10 @@ namespace U3xU4
     auto it = shell_gamma_cache_.find({n, A});
     if (it != shell_gamma_cache_.end()) return it->second;
 
+    auto TT_min = shell_TT_min_.find({n, A});
     std::vector<GammaElement> ge;
-    generate_single_shell_gamma_elements(n, A, ge);
+    generate_single_shell_gamma_elements(
+        n, A, ge, (TT_min != shell_TT_min_.end()) ? TT_min->second : 0);
     return shell_gamma_cache_.emplace(std::pair{n, A}, std::move(ge))
         .first->second;
   }
@@ -789,12 +801,33 @@ namespace U3xU4
     // reduce it once. This removes the redundant UN->U(3)xU(4) branching that
     // was repeated for the same (n, A) across distributions, and leaves the
     // cache read-only for the (parallel) gamma loop.
+    //
+    // Isospin pruning: the total T of a distribution is at most the sum of
+    // its shells' T, and shell n with k nucleons reaches at most
+    // 2T = min(k, 2c - k), c = (n+1)(n+2) states per nucleon species (one
+    // species fills first). For the total to reach the target 2T (|N - Z|,
+    // or the fixed TT), shell n needs 2T >= target - (largest 2T of the other
+    // shells). The cache is shared by every distribution with (n, A), so keep
+    // the smallest such requirement over them.
+    const int TT_target = std::max(std::abs(MMT_), TT_);
+    shell_TT_min_.clear();
     std::set<std::pair<int, int>> na_pairs;
     for (size_t dist_id = 0; dist_id < n_distributions(); dist_id++)
     {
       const auto dist = distribution(dist_id);
+      int TT_sum = 0;
       for (int n = 0; n < static_cast<int>(dist.size()); n++)
-        if (dist[n] > 0) na_pairs.insert({n, dist[n]});
+        TT_sum += std::min<int>(dist[n], 2 * (n + 1) * (n + 2) - dist[n]);
+      for (int n = 0; n < static_cast<int>(dist.size()); n++)
+        if (dist[n] > 0)
+        {
+          na_pairs.insert({n, dist[n]});
+          const int TT_shell =
+              std::min<int>(dist[n], 2 * (n + 1) * (n + 2) - dist[n]);
+          const int need = std::max(0, TT_target - (TT_sum - TT_shell));
+          auto [it, inserted] = shell_TT_min_.try_emplace({n, dist[n]}, need);
+          if (!inserted) it->second = std::min(it->second, need);
+        }
     }
     for (const auto& [n, A] : na_pairs) single_shell_gammas(n, A);
   }

@@ -331,6 +331,12 @@ namespace U3xU4
     // memoized single-shell gamma elements, keyed by (shell n, particles A).
     std::map<std::pair<int, int>, std::vector<GammaElement>> shell_gamma_cache_;
 
+    // smallest 2T that shell n with A nucleons must be able to reach, over
+    // the distributions that contain (n, A): with the other shells at their
+    // largest isospin, the total must still reach the target isospin (see
+    // precompute_shell_gammas). U(4) irreps below it are never reduced.
+    std::map<std::pair<int, int>, int> shell_TT_min_;
+
     // (3) omegas:
 
     std::vector<OmegaElementU4> omega_elements_u4_;
@@ -505,12 +511,14 @@ namespace U3xU4
      * @param n Shell number.
      * @param A Number of particles in the shell.
      * @param gamma_elements Resulting vector of gamma elements.
+     * @param TT_min Skip U(4) irreps whose largest 2T is below TT_min.
      *
      * @note To avoid repetitive memory allocations, the vector where the
      * generated gamma elements are stored is passed by reference.
      */
     void generate_single_shell_gamma_elements(
-        int n, int A, std::vector<GammaElement>& gamma_elements);
+        int n, int A, std::vector<GammaElement>& gamma_elements,
+        int TT_min = 0);
 
     // Cached accessor for single-shell gamma elements. They depend only on
     // (n, A), which recurs across many distributions, so the (expensive)
