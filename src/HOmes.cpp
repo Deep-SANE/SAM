@@ -1,7 +1,10 @@
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <charconv>
 #include <iostream>
@@ -329,11 +332,21 @@ namespace HO
           "/exe/TwBME-HO_NN-only_" + name_ + "_hw" +
           std::to_string(static_cast<int>(hw_)) + "_emax14_e2max28.myg";
 #else
-
-      filename = sam::data_dir() +
-        "/Ab-initio_Interactions/TwBME-HO_NN-only_" + name_ + "_hw" +
-        std::to_string(static_cast<int>(hw_)) + "_emax14_e2max28.myg";
-
+      const std::string base = "TwBME-HO_NN-only_" + name_ + "_hw" +
+          std::to_string(static_cast<int>(hw_)) + "_emax14_e2max28.myg";
+      const std::string subdir_path =
+          sam::data_dir() + "/Ab-initio_Interactions/TwoBodyOperatorJT/" + base;
+      const std::string root_path =
+          sam::data_dir() + "/Ab-initio_Interactions/" + base;
+#ifdef READ_TWBME_FROM_BINARY
+      filename = std::filesystem::exists(subdir_path + ".bin")
+                     ? subdir_path
+                     : root_path;
+#else
+      filename = std::filesystem::exists(subdir_path)
+                     ? subdir_path
+                     : root_path;
+#endif
 #endif
 
 #ifdef USE_MPI
@@ -375,83 +388,110 @@ namespace HO
 #endif
     utils::print("Number of mes: {}\n", num_me);
 
-    // Allocate temporary buffers
+    if (num_me <= 0) return;
+
+    // Read the 6 parallel binary arrays in fixed-size chunks instead of
+    // allocating all num_me entries (up to ~246M => ~6.9 GB) plus reserving
+    // the full hash table (~12 GB) up front. Only entries passing the
+    // (maxShell_, valenceShell_, Nmax_) model-space cut are inserted.
     /* From subroutine write_scalar_operator_binary_myg(this, f)
        in NuHamil-public/src/TwoBody/TwoBodyLabOps.F90:
     integer :: a, b, c, d, bra, ket
     integer :: j, ipar, itz, ich, nn
     integer, allocatable :: ia(:), ib(:), ic(:), id(:), jj(:)
     */
-    std::vector<int> ia(num_me), ib(num_me), ic(num_me), id(num_me), J(num_me);
-    std::vector<double> v(num_me);
+    const std::size_t n_total = static_cast<std::size_t>(num_me);
+    const std::streamoff data_off = infile.tellg();
+    const std::streamoff stride_i =
+        static_cast<std::streamoff>(n_total * sizeof(int));
+    const std::streamoff off_a = data_off;
+    const std::streamoff off_b = off_a + stride_i;
+    const std::streamoff off_c = off_b + stride_i;
+    const std::streamoff off_d = off_c + stride_i;
+    const std::streamoff off_J = off_d + stride_i;
+    const std::streamoff off_v = off_J + stride_i;
 
-    // Read data arrays
-    utils::readBinary(infile, ia);
-    utils::readBinary(infile, ib);
-    utils::readBinary(infile, ic);
-    utils::readBinary(infile, id);
-    utils::readBinary(infile, J);
-    utils::readBinary(infile, v);
+    constexpr std::size_t kChunk = 4'000'000; // ~112 MB temporary buffers
+    const std::size_t buf_n = std::min(n_total, kChunk);
+    std::vector<int> ia(buf_n), ib(buf_n), ic(buf_n), id(buf_n), J(buf_n);
+    std::vector<double> v(buf_n);
 
-    if (!infile)
-      throw std::runtime_error("Failed to read matrix elements from: " + filename);
+    auto read_slice = [&](std::streamoff base_off, std::size_t start,
+                          std::size_t count, auto& vec) {
+      using elem_t = typename std::decay_t<decltype(vec)>::value_type;
+      infile.seekg(base_off +
+                   static_cast<std::streamoff>(start * sizeof(elem_t)));
+      infile.read(reinterpret_cast<char*>(vec.data()),
+                  static_cast<std::streamsize>(count * sizeof(elem_t)));
+      if (!infile)
+      {
+        throw std::runtime_error("Failed to read matrix elements from: " +
+                                 filename);
+      }
+    };
 
-    // Populate the map
+    // Populate the map chunk-by-chunk
 #ifdef CHECKING_2B_CHANNELS
     int violate_isospin = 0, violate_parity = 0, np_cnt = 0, violate_Pauli = 0,
         double_cnt = 0;
 #endif
-    me_map.reserve(num_me);
-    for (int i = 0; i < num_me; ++i)
+    for (std::size_t start = 0; start < n_total; start += kChunk)
     {
-      const auto &oa = orbit_map.getOrbit(ia[i]);
-      const auto &ob = orbit_map.getOrbit(ib[i]); 
-      const auto &oc = orbit_map.getOrbit(ic[i]);
-      const auto &od = orbit_map.getOrbit(id[i]);
-/*
-      std::cout << "ia: " << ia[i] << "\t" << oa << std::endl;
-      std::cout << "ib: " << ib[i] << "\t" << ob << std::endl;
-      std::cout << "ic: " << ic[i] << "\t" << oc << std::endl;
-      std::cout << "id: " << id[i] << "\t" << od << std::endl;
-*/
-      qn_t ea = oa.shell(), eb = ob.shell(), ec = oc.shell(), ed = od.shell();
+      const std::size_t cnt = std::min(kChunk, n_total - start);
+      read_slice(off_a, start, cnt, ia);
+      read_slice(off_b, start, cnt, ib);
+      read_slice(off_c, start, cnt, ic);
+      read_slice(off_d, start, cnt, id);
+      read_slice(off_J, start, cnt, J);
+      read_slice(off_v, start, cnt, v);
 
-      assert((oa.mmt_ + ob.mmt_) == (oc.mmt_ + od.mmt_));
-      assert((oa.l_ + ob.l_ + oc.l_ + od.l_) % 2 == 0);
+      for (std::size_t i = 0; i < cnt; ++i)
+      {
+        const auto& oa = orbit_map.getOrbit(ia[i]);
+        const auto& ob = orbit_map.getOrbit(ib[i]);
+        const auto& oc = orbit_map.getOrbit(ic[i]);
+        const auto& od = orbit_map.getOrbit(id[i]);
 
-      if (ea > maxShell_ || eb > maxShell_ || ec > maxShell_ || ed > maxShell_)
-        continue;
+        qn_t ea = oa.shell(), eb = ob.shell(), ec = oc.shell(), ed = od.shell();
 
-      qn_t ab_Nhw = 0;
-      if (ea > valenceShell_) ab_Nhw += (ea - valenceShell_);
-      if (eb > valenceShell_) ab_Nhw += (eb - valenceShell_);
-      if (ab_Nhw > Nmax_) continue;
+        assert((oa.mmt_ + ob.mmt_) == (oc.mmt_ + od.mmt_));
+        assert((oa.l_ + ob.l_ + oc.l_ + od.l_) % 2 == 0);
 
-      qn_t cd_Nhw = 0;
-      if (ec > valenceShell_) cd_Nhw += (ec - valenceShell_);
-      if (ed > valenceShell_) cd_Nhw += (ed - valenceShell_);
-      if (cd_Nhw > Nmax_) continue;
+        if (ea > maxShell_ || eb > maxShell_ || ec > maxShell_ || ed > maxShell_)
+          continue;
+
+        qn_t ab_Nhw = 0;
+        if (ea > valenceShell_) ab_Nhw += (ea - valenceShell_);
+        if (eb > valenceShell_) ab_Nhw += (eb - valenceShell_);
+        if (ab_Nhw > Nmax_) continue;
+
+        qn_t cd_Nhw = 0;
+        if (ec > valenceShell_) cd_Nhw += (ec - valenceShell_);
+        if (ed > valenceShell_) cd_Nhw += (ed - valenceShell_);
+        if (cd_Nhw > Nmax_) continue;
 
 #ifdef CHECKING_2B_CHANNELS
-      if (oa.mmt + ob.mmt != oc.mmt + od.mmt)
-        violate_isospin++;
-      if ((oa.l + ob.l + oc.l + od.l) % 2 != 0)
-        violate_parity++;
-      if ((oa.mmt == 1 && ob.mmt == -1) || (oc.mmt == 1 && od.mmt == -1))
-        np_cnt++;
-      if ((ia[i] == ib[i] && J[i] % 2 == 1) ||
-          (ic[i] == id[i] && J[i] % 2 == 1))
-        violate_Pauli++;
-      if ((abs(oa.mmt + ob.mmt) == 2 && ia[i] < ib[i]) ||
-          (abs(oc.mmt + od.mmt) == 2 && ic[i] < id[i]))
-        double_cnt++;
+        if (oa.mmt + ob.mmt != oc.mmt + od.mmt)
+          violate_isospin++;
+        if ((oa.l + ob.l + oc.l + od.l) % 2 != 0)
+          violate_parity++;
+        if ((oa.mmt == 1 && ob.mmt == -1) || (oc.mmt == 1 && od.mmt == -1))
+          np_cnt++;
+        if ((ia[i] == ib[i] && J[i] % 2 == 1) ||
+            (ic[i] == id[i] && J[i] % 2 == 1))
+          violate_Pauli++;
+        if ((abs(oa.mmt + ob.mmt) == 2 && ia[i] < ib[i]) ||
+            (abs(oc.mmt + od.mmt) == 2 && ic[i] < id[i]))
+          double_cnt++;
 #endif
 
-      me_map[{pack_abcd(static_cast<uint16_t>(ia[i]),
-                        static_cast<uint16_t>(ib[i]),
-                        static_cast<uint16_t>(ic[i]),
-                        static_cast<uint16_t>(id[i])),
-              static_cast<qn_t>(J[i])}] = v[i];
+        me_map[{pack_abcd(static_cast<uint16_t>(ia[i]),
+                          static_cast<uint16_t>(ib[i]),
+                          static_cast<uint16_t>(ic[i]),
+                          static_cast<uint16_t>(id[i])),
+                static_cast<qn_t>(J[i])}] = v[i];
+      }
+    }
 
       /* Comment on the phase: in the subroutine, one sees these lines
          ph = ms%jpz(ch)%GetPhase(a,b) * ms%jpz(ch)%GetPhase(c,d)
@@ -489,7 +529,6 @@ namespace HO
          out is always 1. The second phase will be taken when performing
          permutation.
       */
-    }
 
 #ifdef CHECKING_2B_CHANNELS
 #ifdef USE_MPI
@@ -536,83 +575,103 @@ namespace HO
 
     // utils::print("Number of mes: {}\n", num_me);
 
-    // Allocate temporary buffers
-    /* From subroutine write_scalar_operator_binary_myg(this, f)
-       in NuHamil-public/src/TwoBody/TwoBodyLabOps.F90:
-    integer :: a, b, c, d, bra, ket
-    integer :: j, ipar, itz, ich, nn
-    integer, allocatable :: ia(:), ib(:), ic(:), id(:), jj(:)
-    */
-    std::vector<fortran_int> ia(num_me), ib(num_me), ic(num_me), id(num_me), J(num_me);
-    std::vector<fortran_real8> v(num_me);
+    if (num_me <= 0) return;
 
-    // Read data arrays
-    utils::readBinary(infile, ia);
-    utils::readBinary(infile, ib);
-    utils::readBinary(infile, ic);
-    utils::readBinary(infile, id);
-    utils::readBinary(infile, J);
-    utils::readBinary(infile, v);
+    // Stream the 6 parallel arrays in fixed-size chunks (matching
+    // read_from_binary_nuhamil) so large emax files never spike RAM.
+    const std::size_t n_total = static_cast<std::size_t>(num_me);
+    const std::streamoff data_off = infile.tellg();
+    const std::streamoff stride_i =
+        static_cast<std::streamoff>(n_total * sizeof(fortran_int));
+    const std::streamoff off_a = data_off;
+    const std::streamoff off_b = off_a + stride_i;
+    const std::streamoff off_c = off_b + stride_i;
+    const std::streamoff off_d = off_c + stride_i;
+    const std::streamoff off_J = off_d + stride_i;
+    const std::streamoff off_v = off_J + stride_i;
 
-    if (!infile)
-      throw std::runtime_error("Failed to read matrix elements from: " + filename);
+    constexpr std::size_t kChunk = 4'000'000;
+    const std::size_t buf_n = std::min(n_total, kChunk);
+    std::vector<fortran_int> ia(buf_n), ib(buf_n), ic(buf_n), id(buf_n),
+        J(buf_n);
+    std::vector<fortran_real8> v(buf_n);
 
-    // Populate the map
+    auto read_slice = [&](std::streamoff base_off, std::size_t start,
+                          std::size_t count, auto& vec) {
+      using elem_t = typename std::decay_t<decltype(vec)>::value_type;
+      infile.seekg(base_off +
+                   static_cast<std::streamoff>(start * sizeof(elem_t)));
+      infile.read(reinterpret_cast<char*>(vec.data()),
+                  static_cast<std::streamsize>(count * sizeof(elem_t)));
+      if (!infile)
+      {
+        throw std::runtime_error("Failed to read matrix elements from: " +
+                                 filename);
+      }
+    };
+
+    // Populate the map chunk-by-chunk
 #ifdef CHECKING_2B_CHANNELS
     int violate_isospin = 0, violate_parity = 0, np_cnt = 0, violate_Pauli = 0,
         double_cnt = 0;
 #endif
-    me_map.reserve(num_me);
-    for (fortran_int i = 0; i < num_me; ++i)
+    for (std::size_t start = 0; start < n_total; start += kChunk)
     {
-      const auto &oa = orbit_map.getOrbit(ia[i] + 1);
-      const auto &ob = orbit_map.getOrbit(ib[i] + 1); 
-      const auto &oc = orbit_map.getOrbit(ic[i] + 1);
-      const auto &od = orbit_map.getOrbit(id[i] + 1);
-/*
-      std::cout << "ia: " << ia[i] << "\t" << oa << std::endl;
-      std::cout << "ib: " << ib[i] << "\t" << ob << std::endl;
-      std::cout << "ic: " << ic[i] << "\t" << oc << std::endl;
-      std::cout << "id: " << id[i] << "\t" << od << std::endl;
-*/
-      qn_t ea = oa.shell(), eb = ob.shell(), ec = oc.shell(), ed = od.shell();
+      const std::size_t cnt = std::min(kChunk, n_total - start);
+      read_slice(off_a, start, cnt, ia);
+      read_slice(off_b, start, cnt, ib);
+      read_slice(off_c, start, cnt, ic);
+      read_slice(off_d, start, cnt, id);
+      read_slice(off_J, start, cnt, J);
+      read_slice(off_v, start, cnt, v);
 
-      assert((oa.mmt_ + ob.mmt_) == (oc.mmt_ + od.mmt_));
-      assert((oa.l_ + ob.l_ + oc.l_ + od.l_) % 2 == 0);
+      for (std::size_t i = 0; i < cnt; ++i)
+      {
+        const auto& oa = orbit_map.getOrbit(ia[i] + 1);
+        const auto& ob = orbit_map.getOrbit(ib[i] + 1);
+        const auto& oc = orbit_map.getOrbit(ic[i] + 1);
+        const auto& od = orbit_map.getOrbit(id[i] + 1);
 
-      if (ea > maxShell_ || eb > maxShell_ || ec > maxShell_ || ed > maxShell_)
-        continue;
+        qn_t ea = oa.shell(), eb = ob.shell(), ec = oc.shell(), ed = od.shell();
 
-      qn_t ab_Nhw = 0;
-      if (ea > valenceShell_) ab_Nhw += (ea - valenceShell_);
-      if (eb > valenceShell_) ab_Nhw += (eb - valenceShell_);
-      if (ab_Nhw > Nmax_) continue;
+        assert((oa.mmt_ + ob.mmt_) == (oc.mmt_ + od.mmt_));
+        assert((oa.l_ + ob.l_ + oc.l_ + od.l_) % 2 == 0);
 
-      qn_t cd_Nhw = 0;
-      if (ec > valenceShell_) cd_Nhw += (ec - valenceShell_);
-      if (ed > valenceShell_) cd_Nhw += (ed - valenceShell_);
-      if (cd_Nhw > Nmax_) continue;
+        if (ea > maxShell_ || eb > maxShell_ || ec > maxShell_ || ed > maxShell_)
+          continue;
+
+        qn_t ab_Nhw = 0;
+        if (ea > valenceShell_) ab_Nhw += (ea - valenceShell_);
+        if (eb > valenceShell_) ab_Nhw += (eb - valenceShell_);
+        if (ab_Nhw > Nmax_) continue;
+
+        qn_t cd_Nhw = 0;
+        if (ec > valenceShell_) cd_Nhw += (ec - valenceShell_);
+        if (ed > valenceShell_) cd_Nhw += (ed - valenceShell_);
+        if (cd_Nhw > Nmax_) continue;
 
 #ifdef CHECKING_2B_CHANNELS
-      if (oa.mmt + ob.mmt != oc.mmt + od.mmt)
-        violate_isospin++;
-      if ((oa.l + ob.l + oc.l + od.l) % 2 != 0)
-        violate_parity++;
-      if ((oa.mmt == 1 && ob.mmt == -1) || (oc.mmt == 1 && od.mmt == -1))
-        np_cnt++;
-      if ((ia[i] == ib[i] && J[i] % 2 == 1) ||
-          (ic[i] == id[i] && J[i] % 2 == 1))
-        violate_Pauli++;
-      if ((abs(oa.mmt + ob.mmt) == 2 && ia[i] < ib[i]) ||
-          (abs(oc.mmt + od.mmt) == 2 && ic[i] < id[i]))
-        double_cnt++;
+        if (oa.mmt + ob.mmt != oc.mmt + od.mmt)
+          violate_isospin++;
+        if ((oa.l + ob.l + oc.l + od.l) % 2 != 0)
+          violate_parity++;
+        if ((oa.mmt == 1 && ob.mmt == -1) || (oc.mmt == 1 && od.mmt == -1))
+          np_cnt++;
+        if ((ia[i] == ib[i] && J[i] % 2 == 1) ||
+            (ic[i] == id[i] && J[i] % 2 == 1))
+          violate_Pauli++;
+        if ((abs(oa.mmt + ob.mmt) == 2 && ia[i] < ib[i]) ||
+            (abs(oc.mmt + od.mmt) == 2 && ic[i] < id[i]))
+          double_cnt++;
 #endif
 
-      me_map[{pack_abcd(static_cast<uint16_t>(ia[i] + 1),
-                        static_cast<uint16_t>(ib[i] + 1),
-                        static_cast<uint16_t>(ic[i] + 1),
-                        static_cast<uint16_t>(id[i] + 1)),
-              static_cast<qn_t>(J[i])}] = v[i];
+        me_map[{pack_abcd(static_cast<uint16_t>(ia[i] + 1),
+                          static_cast<uint16_t>(ib[i] + 1),
+                          static_cast<uint16_t>(ic[i] + 1),
+                          static_cast<uint16_t>(id[i] + 1)),
+                static_cast<qn_t>(J[i])}] = v[i];
+      }
+    }
 
       /* Comment on the phase: in the subroutine, one sees these lines
          ph = ms%jpz(ch)%GetPhase(a,b) * ms%jpz(ch)%GetPhase(c,d)
@@ -650,7 +709,6 @@ namespace HO
          out is always 1. The second phase will be taken when performing
          permutation.
       */
-    }
 
 #ifdef CHECKING_2B_CHANNELS
 #ifdef USE_MPI
@@ -689,7 +747,6 @@ namespace HO
     // Get number of matrix elements
     int num_me;
     infile >> num_me;
-    me_map.reserve(num_me);
     // Skip the rest of that line
     std::getline(infile, line);
 
@@ -1200,49 +1257,117 @@ namespace HO
   {
     constexpr double tol = 1e-12;
 
-    // Decompress the whole gzip file into memory with zlib (a C library, so
-    // this is independent of the C++ standard library -- it avoids the
-    // libstdc++/libc++ ABI mismatch that linking a system-built
-    // boost::iostreams would introduce under g++/mpicxx).
-    gzFile gz = gzopen(filename.c_str(), "rb");
-    if (!gz)
-      throw std::runtime_error("Failed to open: " + filename);
-
-    std::string content;
+    // Stream the gzip file through a 1 MiB sliding window with zlib (C API,
+    // avoiding libstdc++/libc++ ABI issues) and parse directly with
+    // std::from_chars instead of inflating the entire ~30 GB text stream into
+    // memory. Tokens never exceed ~64 bytes, so refilling whenever fewer than
+    // kMinAvail bytes remain guarantees no token is split across chunks.
+    struct GzScanner
     {
-      char buf[1 << 16];
-      int n;
-      while ((n = gzread(gz, buf, sizeof(buf))) > 0)
-        content.append(buf, static_cast<size_t>(n));
-    }
-    gzclose(gz);
+      enum : std::size_t
+      {
+        kBufSize = 1u << 20, // 1 MiB
+        kMinAvail = 128
+      };
 
-    // Parse with std::from_chars over the in-memory buffer: far faster than
-    // istream >> for the (millions of) values -- no locale, no sentry, no extra
-    // buffer copy. Data after the 2-line header is a flat whitespace-separated
-    // token stream (newlines are just whitespace), so we walk a pointer.
-    const char* p = content.data();
-    const char* end = p + content.size();
-    auto skip_ws = [&] {
-      while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t'))
-        ++p;
+      gzFile gz = nullptr;
+      std::string filename;
+      std::vector<char> buf;
+      std::size_t pos = 0;
+      std::size_t len = 0;
+      bool eof = false;
+
+      explicit GzScanner(const std::string& fn)
+          : gz(gzopen(fn.c_str(), "rb")), filename(fn), buf(kBufSize)
+      {
+        if (!gz) throw std::runtime_error("Failed to open: " + filename);
+        gzbuffer(gz, 1 << 18); // 256 KiB internal zlib read buffer
+      }
+
+      ~GzScanner()
+      {
+        if (gz) gzclose(gz);
+      }
+
+      GzScanner(const GzScanner&) = delete;
+      GzScanner& operator=(const GzScanner&) = delete;
+
+      void ensure(std::size_t min_bytes = kMinAvail)
+      {
+        if (eof || (len - pos) >= min_bytes) return;
+        const std::size_t rem = len - pos;
+        if (rem > 0 && pos > 0) std::memmove(buf.data(), buf.data() + pos, rem);
+        pos = 0;
+        len = rem;
+        while (!eof && len < kBufSize)
+        {
+          const int n = gzread(gz, buf.data() + len,
+                               static_cast<unsigned int>(kBufSize - len));
+          if (n < 0)
+            throw std::runtime_error("Decompression error reading: " + filename);
+          if (n == 0)
+          {
+            eof = true;
+            break;
+          }
+          len += static_cast<std::size_t>(n);
+          if (len >= min_bytes) break;
+        }
+      }
+
+      void skip_ws()
+      {
+        while (true)
+        {
+          while (pos < len &&
+                 (buf[pos] == ' ' || buf[pos] == '\n' ||
+                  buf[pos] == '\r' || buf[pos] == '\t'))
+            ++pos;
+          if (pos < len || eof) return;
+          ensure(1);
+        }
+      }
+
+      void skip_line()
+      {
+        while (true)
+        {
+          while (pos < len && buf[pos] != '\n') ++pos;
+          if (pos < len) { ++pos; return; }
+          if (eof) return;
+          ensure(1);
+        }
+      }
+
+      void next_i(int& v)
+      {
+        skip_ws();
+        ensure(kMinAvail);
+        const char* p = buf.data() + pos;
+        const char* end = buf.data() + len;
+        auto res = std::from_chars(p, end, v);
+        if (res.ec != std::errc())
+          throw std::runtime_error("Parse error: " + filename);
+        pos = static_cast<std::size_t>(res.ptr - buf.data());
+      }
+
+      void next_d(double& v)
+      {
+        skip_ws();
+        ensure(kMinAvail);
+        const char* p = buf.data() + pos;
+        const char* end = buf.data() + len;
+        auto res = std::from_chars(p, end, v);
+        if (res.ec != std::errc())
+          throw std::runtime_error("Parse error: " + filename);
+        pos = static_cast<std::size_t>(res.ptr - buf.data());
+      }
     };
-    auto next_d = [&](double& v) {
-      skip_ws();
-      auto res = std::from_chars(p, end, v);
-      if (res.ec != std::errc()) throw std::runtime_error("Parse error: " + filename);
-      p = res.ptr;
-    };
-    auto next_i = [&](int& v) {
-      skip_ws();
-      auto res = std::from_chars(p, end, v);
-      if (res.ec != std::errc()) throw std::runtime_error("Parse error: " + filename);
-      p = res.ptr;
-    };
-    auto skip_line = [&] {
-      while (p < end && *p != '\n') ++p;
-      if (p < end) ++p;
-    };
+
+    GzScanner scan(filename);
+    auto next_d = [&](double& v) { scan.next_d(v); };
+    auto next_i = [&](int& v) { scan.next_i(v); };
+    auto skip_line = [&] { scan.skip_line(); };
 
     // (1) header comment
     skip_line();
@@ -1318,6 +1443,9 @@ namespace HO
     for (int i1 = 0; i1 < num_nlj; ++i1)
     {
       const auto& o1 = orbit_map.getOrbit(2 * i1 + 1);
+      // NuHamil orbits are enumerated in non-decreasing shell order e = 2n+l,
+      // so once o1.shell() exceeds maxShell_ no later entry can pass the cut.
+      if (o1.shell() > maxShell_) break;
       for (int i2 = 0; i2 <= i1; ++i2)
       {
         const auto& o2 = orbit_map.getOrbit(2 * i2 + 1);
