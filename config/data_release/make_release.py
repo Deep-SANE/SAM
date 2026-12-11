@@ -5,14 +5,14 @@ Selects the operator expansions to publish from a SAM data directory, writes
 one gzip asset per file for the GitHub release, and regenerates
 config/data_release/manifest.tsv and the file table in its README.md.
 
-Selection: only the canonical expansion files <Operator>_hw20 under
-<Body>/<Operator>/Expansion/. Log files and variants with extra suffixes
-(e.g. _Nmax10, _Nmax8_PD) are skipped; the canonical file is the one that
-reaches the largest maxShell.
+Selection: only the curated release operators listed in DESCRIPTIONS, taking
+the canonical <Operator>_hw20 file under <Body>/<Operator>/Expansion/. Local
+SRG or NO2B interactions, log files, and archived variants (_Nmax12, _Nmax8_PD)
+are excluded.
 
 Usage:
-  python3 config/data_release/make_release.py --data-dir data --out ../release-assets \\
-                                   --release data-v1
+  python3 config/data_release/make_release.py --data-dir data --out ../SAM-data-v2 \\
+                                   --release data-v2
 """
 
 import argparse
@@ -48,10 +48,10 @@ DESCRIPTIONS = {
   ("TwoBodyOperatorJT", "L.L"): "two-body part of L.L",
   ("TwoBodyOperatorJT", "L.S"): "two-body part of L.S",
   ("TwoBodyOperatorJT", "Rrel"): "two-body part of the intrinsic radius squared",
+  ("TwoBodyOperatorJT", "N2LO_EMN500_bare"): "N2LO Entem-Machleidt-Nosyk 500 MeV, bare",
   ("TwoBodyOperatorJT", "N2LO_opt_bare"): "NNLOopt chiral NN, bare",
-  ("TwoBodyOperatorJT", "N2LO_opt_srg2.0"): "NNLOopt chiral NN, SRG 2.0 fm^-1",
   ("TwoBodyOperatorJT", "N2LO_sat_bare"): "NNLOsat chiral NN part, bare",
-  ("TwoBodyOperatorJT", "N3LO_EM500_srg2.0"): "N3LO Entem-Machleidt 500 MeV, SRG 2.0 fm^-1",
+  ("TwoBodyOperatorJT", "N3LO_EM500_bare"): "N3LO Entem-Machleidt 500 MeV, bare",
   ("TwoBodyOperatorJT", "N3LO_EMN500_bare"): "N3LO Entem-Machleidt-Nosyk 500 MeV, bare",
   ("TwoBodyOperatorJT", "N4LO_EMN500_bare"): "N4LO Entem-Machleidt-Nosyk 500 MeV, bare",
 }
@@ -76,12 +76,16 @@ def header(path):
 
 def select(data_dir):
   rows = []
-  for body in BODIES:
-    for exp_dir in sorted((data_dir / body).glob("*/Expansion")):
-      op = exp_dir.parent.name
-      path = exp_dir / f"{op}_hw{HW}"
-      if path.is_file():
-        rows.append((body, op, path))
+  missing = []
+  for body, op in sorted(DESCRIPTIONS):
+    path = data_dir / body / op / "Expansion" / f"{op}_hw{HW}"
+    if path.is_file():
+      rows.append((body, op, path))
+    else:
+      missing.append(str(path))
+  if missing:
+    raise FileNotFoundError("Missing expected release files:\n  " +
+                            "\n  ".join(missing))
   return rows
 
 
