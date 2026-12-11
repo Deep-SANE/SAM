@@ -250,6 +250,7 @@ namespace U3xU4
 #endif
       U3xU4::WBlockCache w_cache;
       U3xU4::SingleRmeThreadCache single_rme_cache;
+      U3xU4::RmeComputeScratch rme_scratch;
       U3xU4::IrrepUnifier iu;
       U3xU4::UnifiedShareGammas uT_view;
       std::vector<double> MEs;
@@ -266,8 +267,7 @@ namespace U3xU4
         const auto ket_id = std::get<1>(connected_irreps[ci]);
         const auto connected_tensors_id = std::get<2>(connected_irreps[ci]);
 
-        g_asm_block = block_id_of_ci[ci];
-        w_cache.set_block(g_asm_block);
+        w_cache.set_block(block_id_of_ci[ci]);
 
         const auto& tensors2 = connected_tensors[connected_tensors_id];
 
@@ -310,7 +310,7 @@ namespace U3xU4
             ket_labels, ket_amax, ket_dim,
             cgcJ, kets_JJ, JJ_opt, bras_JJ, kets_MMT, MMT_opt, bras_MMT,
             gelfand_labels, RMEdb, cgcs, racah9, wigU3SO3db, wigU4SU2SU2db,
-            uT_view, single_rme_cache, w_cache, MEs.data());
+            uT_view, single_rme_cache, rme_scratch, w_cache, MEs.data());
 
 #ifdef USE_OPENMP
         auto& ija_ = ija_local;

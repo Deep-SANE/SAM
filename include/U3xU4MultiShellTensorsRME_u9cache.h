@@ -1,25 +1,28 @@
 #pragma once
 
-// Thread-local flat-hashed U(3) and U(4) 9-irrep recoupling caches with
-// analytical scalar-irrep reductions.
+// Per-thread flat-hashed U(3) and U(4) 9-irrep recoupling caches with
+// analytical scalar-irrep reductions for all 9 irrep positions.
 //
 // Both fetch_U3U9() and fetch_U4U9() return a raw const double* pointing to a
 // contiguous 6D row-major array in standard U3U9 / U4U9 index order:
 //   (AC, BD, ABCD, AB, CD, ACBD).
 //
-// Mathematical shortcuts (all verified against u3::U9 / u4::U9 to < 2e-15):
+// Mathematical shortcuts (matching u3::detail::try_u3u9_zero and
+// u4::detail::try_u4u9_zero to < 2e-15):
 //   1. Five two-zero scalar pairs (B=D=0, A=C=0, A=B=0, C=D=0, B=C=0) reduce
 //      identically to an m x m identity matrix I_m (no hash lookup, no DB call).
-//      Note: A=D=0 swaps B x C <-> C x B and carries an interchange phase/matrix,
-//      so it intentionally goes through the single-zero D=0 -> Z6 path.
-//   2. Single-zero cases bypass U9 and fetch a 6-irrep U6 or Z6 table directly:
-//        * D = 0 (spectator shell):   U9(d,0,c,a,0,f) = Z6(B,A,ABCD,C;AB,AC)(a,c,d,f)
-//        * B = 0 (first active):      U9(d,0,c,0,b,f) = U6(A,C,ABCD,D;AC,CD)(d,f,b,c)
-//        * C = 0 (empty ket shell):   U9(0,e,c,a,0,f) = U6(A,B,ABCD,D;AB,BD)(a,c,e,f)
-//      Scalar checks test SU(3) (lam == mu == 0) and SU(4) (P1 == P2 == P3 == 0),
-//      so closed shells such as 0s [0,0,0][1,1,1,1] also take the fast paths.
-//   3. All per-thread maps clear automatically whenever sam::clear() bumps
-//      u9_cache_epoch().
+//      For A=D=0 with m = 1, returns +/-1 directly via phi3/phi4 (no lookup);
+//      m > 1 routes through the D=0 -> Z6 path.
+//   2. All nine single-zero positions (D, B, C, A, AB, AC, CD, BD, ABCD) bypass
+//      u3u9db/u4u9db and cache directly under 6-irrep keys using 6-irrep U6/Z6
+//      reductions. Scalar checks test SU(3) (lam == mu == 0) and SU(4)
+//      (P1 == P2 == P3 == 0), so closed shells such as 0s [0,0,0][1,1,1,1]
+//      take the fast A=0 path.
+//   3. Hot MatrixElements_* paths pass explicit per-thread U3U9ThreadCache and
+//      U4U9ThreadCache instances created inside #pragma omp parallel (zero
+//      emulated TLS overhead, automatic memory release on region exit).
+//      Backward-compatible cacheless overloads use thread_local caches cleared
+//      automatically whenever sam::clear() bumps u9_cache_epoch().
 //
 // Pointer lifetime: a returned pointer into a U(3) flat map stays valid until
 // the next fetch_U3U9() call on the same thread (and independently for U(4)),
@@ -272,7 +275,123 @@ namespace U3xU4::rme_detail
     return val;
   }
 
+  inline const double* scalar_sign_ptr(double s)
+  {
+    static const double kOne = 1.0;
+    static const double kMinusOne = -1.0;
+    return (s >= 0.0) ? &kOne : &kMinusOne;
+  }
+
+  // Fetch the m x m SU(3) interchange matrix Phi(X, Y; Z) = Z6(X, 0, Z, Y; X, Y).
+  inline u3::U3Z6<u3::coeffs_t> get_u3phi(const u3::irrep& X,
+                                          const u3::irrep& Y,
+                                          const u3::irrep& Z, int m)
+  {
+    if (m == 1)
+    {
+      u3::U3Z6<u3::coeffs_t> p(1, 1, 1, 1);
+      p[0] = u3::detail::phi3(X, Y, Z);
+      return p;
+    }
+    const u3::irrep z3(0, 0);
+    return u3::u3z6db().get_U3Z6(X, z3, Z, Y, X, 1, m, Y, 1, m);
+  }
+
+  // Fetch the m x m SU(4) interchange matrix Phi(X, Y; Z) = Z6(X, 0, Z, Y; X, Y).
+  inline u4::U4Z6<u4::coeffs_t> get_u4phi(const u4::irrep& X,
+                                          const u4::irrep& Y,
+                                          const u4::irrep& Z, int m)
+  {
+    if (m == 1)
+    {
+      u4::U4Z6<u4::coeffs_t> p(1, 1, 1, 1);
+      p[0] = u4::detail::phi4(X, Y, Z);
+      return p;
+    }
+    const u4::irrep z4(0, 0, 0);
+    return u4::u4z6db().get_U4Z6(X, z4, Z, Y, X, 1, m, Y, 1, m);
+  }
+
+  struct U3U9ThreadCache
+  {
+    boost::unordered_flat_map<KeyU3_6, CoeffsVal, HashKeyU3_6> d0_z6;
+    boost::unordered_flat_map<KeyU3_6, CoeffsVal, HashKeyU3_6> b0_u6;
+    boost::unordered_flat_map<KeyU3_6, CoeffsVal, HashKeyU3_6> c0_u6;
+    boost::unordered_flat_map<KeyU3_6, CoeffsVal, HashKeyU3_6> a0_z6;
+    boost::unordered_flat_map<KeyU3_6, CoeffsVal, HashKeyU3_6> ab0;
+    boost::unordered_flat_map<KeyU3_6, CoeffsVal, HashKeyU3_6> ac0;
+    boost::unordered_flat_map<KeyU3_6, CoeffsVal, HashKeyU3_6> cd0;
+    boost::unordered_flat_map<KeyU3_6, CoeffsVal, HashKeyU3_6> bd0;
+    boost::unordered_flat_map<KeyU3_6, CoeffsVal, HashKeyU3_6> abcd0;
+    boost::unordered_flat_map<KeyU3_9, CoeffsVal, HashKeyU3_9> general;
+    uint64_t epoch = 0;
+
+    void clear()
+    {
+      d0_z6.clear();
+      b0_u6.clear();
+      c0_u6.clear();
+      a0_z6.clear();
+      ab0.clear();
+      ac0.clear();
+      cd0.clear();
+      bd0.clear();
+      abcd0.clear();
+      general.clear();
+    }
+
+    void sync()
+    {
+      const uint64_t ep = u9_cache_epoch();
+      if (ep != epoch)
+      {
+        clear();
+        epoch = ep;
+      }
+    }
+  };
+
+  struct U4U9ThreadCache
+  {
+    boost::unordered_flat_map<KeyU4_6, CoeffsVal, HashKeyU4_6> d0_z6;
+    boost::unordered_flat_map<KeyU4_6, CoeffsVal, HashKeyU4_6> b0_u6;
+    boost::unordered_flat_map<KeyU4_6, CoeffsVal, HashKeyU4_6> c0_u6;
+    boost::unordered_flat_map<KeyU4_6, CoeffsVal, HashKeyU4_6> a0_z6;
+    boost::unordered_flat_map<KeyU4_6, CoeffsVal, HashKeyU4_6> ab0;
+    boost::unordered_flat_map<KeyU4_6, CoeffsVal, HashKeyU4_6> ac0;
+    boost::unordered_flat_map<KeyU4_6, CoeffsVal, HashKeyU4_6> cd0;
+    boost::unordered_flat_map<KeyU4_6, CoeffsVal, HashKeyU4_6> bd0;
+    boost::unordered_flat_map<KeyU4_6, CoeffsVal, HashKeyU4_6> abcd0;
+    boost::unordered_flat_map<KeyU4_9, CoeffsVal, HashKeyU4_9> general;
+    uint64_t epoch = 0;
+
+    void clear()
+    {
+      d0_z6.clear();
+      b0_u6.clear();
+      c0_u6.clear();
+      a0_z6.clear();
+      ab0.clear();
+      ac0.clear();
+      cd0.clear();
+      bd0.clear();
+      abcd0.clear();
+      general.clear();
+    }
+
+    void sync()
+    {
+      const uint64_t ep = u9_cache_epoch();
+      if (ep != epoch)
+      {
+        clear();
+        epoch = ep;
+      }
+    }
+  };
+
   inline const double* fetch_U3U9(
+      U3U9ThreadCache& cache,
       const u3::irrep& A, const u3::irrep& B, const u3::irrep& C,
       const u3::irrep& D, const u3::irrep& AB, const u3::irrep& CD,
       const u3::irrep& AC, const u3::irrep& BD, const u3::irrep& ABCD,
@@ -293,30 +412,8 @@ namespace U3xU4::rme_detail
                  rhoABmax * rhoCDmax * rhoACBDmax == m * m);
       return identity_matrix_ptr(m);
     }
-
-    struct U3U9ThreadCache
-    {
-      boost::unordered_flat_map<KeyU3_6, CoeffsVal, HashKeyU3_6> d0_z6;
-      boost::unordered_flat_map<KeyU3_6, CoeffsVal, HashKeyU3_6> b0_u6;
-      boost::unordered_flat_map<KeyU3_6, CoeffsVal, HashKeyU3_6> c0_u6;
-      boost::unordered_flat_map<KeyU3_9, CoeffsVal, HashKeyU3_9> general;
-      uint64_t epoch = 0;
-
-      void sync()
-      {
-        const uint64_t ep = u9_cache_epoch();
-        if (ep != epoch)
-        {
-          d0_z6.clear();
-          b0_u6.clear();
-          c0_u6.clear();
-          general.clear();
-          epoch = ep;
-        }
-      }
-    };
-    thread_local U3U9ThreadCache cache;
-    cache.sync();
+    if (zA && zD && rhoABCDmax == 1)
+      return scalar_sign_ptr(u3::detail::phi3(B, C, ABCD));
 
     if (zD)
     {
@@ -354,6 +451,290 @@ namespace U3xU4::rme_detail
                                  rhoABmax, rhoABCDmax, rhoBDmax, rhoACBDmax));
       return it->second.ptr();
     }
+    if (zA)
+    {
+      // A = 0 -> AB = B, AC = C (rhoAB = rhoAC = 1); 1 Z6 conjugated by 4 Phis.
+      const KeyU3_6 key = make_key_u3_6(C, D, ABCD, B, CD, BD);
+      if (auto it = cache.a0_z6.find(key); it != cache.a0_z6.end())
+        return it->second.ptr();
+      const auto z6_core = u3::u3z6db().get_U3Z6(
+          C, D, ABCD, B, CD, rhoCDmax, rhoABCDmax, BD, rhoBDmax, rhoACBDmax);
+      CoeffsVal val;
+      const size_t total =
+          static_cast<size_t>(rhoBDmax) * rhoABCDmax * rhoCDmax * rhoACBDmax;
+      if (total == 1)
+      {
+        val.scalar = u3::detail::phi3(C, D, CD) *
+                     u3::detail::phi3(B, CD, ABCD) *
+                     u3::detail::phi3(D, B, BD) *
+                     u3::detail::phi3(BD, C, ABCD) * z6_core.data()[0];
+      }
+      else
+      {
+        const auto pCD = get_u3phi(C, D, CD, rhoCDmax);
+        const auto pBCD = get_u3phi(B, CD, ABCD, rhoABCDmax);
+        const auto pDB = get_u3phi(D, B, BD, rhoBDmax);
+        const auto pBDC = get_u3phi(BD, C, ABCD, rhoACBDmax);
+        val.vec.resize(total);
+        for (int e = 0; e < rhoBDmax; ++e)
+          for (int c = 0; c < rhoABCDmax; ++c)
+            for (int b = 0; b < rhoCDmax; ++b)
+              for (int f = 0; f < rhoACBDmax; ++f)
+              {
+                double s = 0.0;
+                for (int bp = 0; bp < rhoCDmax; ++bp)
+                  for (int cp = 0; cp < rhoABCDmax; ++cp)
+                    for (int ep = 0; ep < rhoBDmax; ++ep)
+                      for (int fp = 0; fp < rhoACBDmax; ++fp)
+                        s += pCD(0, b, 0, bp) * pBCD(0, c, 0, cp) *
+                             z6_core(bp, cp, ep, fp) *
+                             pDB(0, ep, 0, e) * pBDC(0, fp, 0, f);
+                const size_t idx =
+                    ((static_cast<size_t>(e) * rhoABCDmax + c) * rhoCDmax + b) *
+                        rhoACBDmax +
+                    f;
+                val.vec[idx] = s;
+              }
+      }
+      auto [it, _] = cache.a0_z6.emplace(key, std::move(val));
+      return it->second.ptr();
+    }
+
+    const bool zAB = is_su3_scalar(AB);
+    const bool zAC = is_su3_scalar(AC);
+    const bool zCD = is_su3_scalar(CD);
+    const bool zBD = is_su3_scalar(BD);
+    const bool zABCD = is_su3_scalar(ABCD);
+
+    if (zAB || zAC || zCD || zBD || zABCD)
+    {
+      const u3::irrep z3(0, 0);
+      if (zAB)
+      {
+        const KeyU3_6 key = make_key_u3_6(A, C, D, CD, AC, BD);
+        if (auto it = cache.ab0.find(key); it != cache.ab0.end())
+          return it->second.ptr();
+        const int rAC_B = u3::Rho(AC, B, C);
+        const auto z6 = u3::u3z6db().get_U3Z6(
+            B, A, C, C, z3, 1, 1, AC, rhoACmax, rAC_B);
+        const auto u6 = u3::u3u6db().get_U3U6(
+            AC, B, CD, D, C, rAC_B, rhoCDmax, BD, rhoBDmax, rhoACBDmax);
+        CoeffsVal val;
+        const size_t total =
+            static_cast<size_t>(rhoACmax) * rhoBDmax * rhoCDmax * rhoACBDmax;
+        if (total == 1)
+        {
+          double s = 0.0;
+          for (int x = 0; x < rAC_B; ++x) s += z6(0, 0, 0, x) * u6(x, 0, 0, 0);
+          val.scalar = s;
+        }
+        else
+        {
+          val.vec.resize(total);
+          for (int d = 0; d < rhoACmax; ++d)
+            for (int e = 0; e < rhoBDmax; ++e)
+              for (int b = 0; b < rhoCDmax; ++b)
+                for (int f = 0; f < rhoACBDmax; ++f)
+                {
+                  double s = 0.0;
+                  for (int x = 0; x < rAC_B; ++x)
+                    s += z6(0, 0, d, x) * u6(x, b, e, f);
+                  const size_t idx =
+                      ((static_cast<size_t>(d) * rhoBDmax + e) * rhoCDmax + b) *
+                          rhoACBDmax +
+                      f;
+                  val.vec[idx] = s;
+                }
+        }
+        auto [it, _] = cache.ab0.emplace(key, std::move(val));
+        return it->second.ptr();
+      }
+      if (zAC)
+      {
+        const KeyU3_6 key = make_key_u3_6(A, B, D, AB, CD, BD);
+        if (auto it = cache.ac0.find(key); it != cache.ac0.end())
+          return it->second.ptr();
+        const int rAB_C = u3::Rho(AB, C, B);
+        const auto z6 = u3::u3z6db().get_U3Z6(
+            C, A, B, B, z3, 1, 1, AB, rhoABmax, rAB_C);
+        const auto u6 = u3::u3u6db().get_U3U6(
+            AB, C, BD, D, B, rAB_C, rhoBDmax, CD, rhoCDmax, rhoABCDmax);
+        CoeffsVal val;
+        const size_t total =
+            static_cast<size_t>(rhoBDmax) * rhoABCDmax * rhoABmax * rhoCDmax;
+        if (total == 1)
+        {
+          double s = 0.0;
+          for (int x = 0; x < rAB_C; ++x) s += z6(0, 0, 0, x) * u6(x, 0, 0, 0);
+          val.scalar = s;
+        }
+        else
+        {
+          val.vec.resize(total);
+          for (int e = 0; e < rhoBDmax; ++e)
+            for (int c = 0; c < rhoABCDmax; ++c)
+              for (int a = 0; a < rhoABmax; ++a)
+                for (int b = 0; b < rhoCDmax; ++b)
+                {
+                  double s = 0.0;
+                  for (int x = 0; x < rAB_C; ++x)
+                    s += z6(0, 0, a, x) * u6(x, e, b, c);
+                  const size_t idx =
+                      ((static_cast<size_t>(e) * rhoABCDmax + c) * rhoABmax + a) *
+                          rhoCDmax +
+                      b;
+                  val.vec[idx] = s;
+                }
+        }
+        auto [it, _] = cache.ac0.emplace(key, std::move(val));
+        return it->second.ptr();
+      }
+      if (zCD)
+      {
+        const KeyU3_6 key = make_key_u3_6(A, B, C, AB, AC, BD);
+        if (auto it = cache.cd0.find(key); it != cache.cd0.end())
+          return it->second.ptr();
+        const int rAC_D = u3::Rho(AC, D, A);
+        const auto z6 = u3::u3z6db().get_U3Z6(
+            D, C, A, A, z3, 1, 1, AC, rhoACmax, rAC_D);
+        const auto u6 = u3::u3u6db().get_U3U6(
+            AC, D, AB, B, A, rAC_D, rhoABmax, BD, rhoBDmax, rhoACBDmax);
+        const auto pCA = get_u3phi(C, A, AC, rhoACmax);
+        const auto pDB = get_u3phi(D, B, BD, rhoBDmax);
+        CoeffsVal val;
+        const size_t total =
+            static_cast<size_t>(rhoACmax) * rhoBDmax * rhoABmax * rhoACBDmax;
+        if (total == 1)
+        {
+          double u_ab0 = 0.0;
+          for (int x = 0; x < rAC_D; ++x)
+            u_ab0 += z6(0, 0, 0, x) * u6(x, 0, 0, 0);
+          val.scalar = pCA(0, 0, 0, 0) * pDB(0, 0, 0, 0) * u_ab0;
+        }
+        else
+        {
+          val.vec.resize(total);
+          for (int d = 0; d < rhoACmax; ++d)
+            for (int e = 0; e < rhoBDmax; ++e)
+              for (int a = 0; a < rhoABmax; ++a)
+                for (int f = 0; f < rhoACBDmax; ++f)
+                {
+                  double s = 0.0;
+                  for (int dp = 0; dp < rhoACmax; ++dp)
+                    for (int ep = 0; ep < rhoBDmax; ++ep)
+                    {
+                      double u_ab0 = 0.0;
+                      for (int x = 0; x < rAC_D; ++x)
+                        u_ab0 += z6(0, 0, dp, x) * u6(x, a, ep, f);
+                      s += pCA(0, dp, 0, d) * pDB(0, ep, 0, e) * u_ab0;
+                    }
+                  const size_t idx =
+                      ((static_cast<size_t>(d) * rhoBDmax + e) * rhoABmax + a) *
+                          rhoACBDmax +
+                      f;
+                  val.vec[idx] = s;
+                }
+        }
+        auto [it, _] = cache.cd0.emplace(key, std::move(val));
+        return it->second.ptr();
+      }
+      if (zBD)
+      {
+        const KeyU3_6 key = make_key_u3_6(A, B, C, AB, CD, AC);
+        if (auto it = cache.bd0.find(key); it != cache.bd0.end())
+          return it->second.ptr();
+        const int rAB_D = u3::Rho(AB, D, A);
+        const auto z6 = u3::u3z6db().get_U3Z6(
+            D, B, A, A, z3, 1, 1, AB, rhoABmax, rAB_D);
+        const auto u6 = u3::u3u6db().get_U3U6(
+            AB, D, AC, C, A, rAB_D, rhoACmax, CD, rhoCDmax, rhoABCDmax);
+        const auto pBA = get_u3phi(B, A, AB, rhoABmax);
+        const auto pDC = get_u3phi(D, C, CD, rhoCDmax);
+        CoeffsVal val;
+        const size_t total =
+            static_cast<size_t>(rhoACmax) * rhoABCDmax * rhoABmax * rhoCDmax;
+        if (total == 1)
+        {
+          double u_ab0 = 0.0;
+          for (int x = 0; x < rAB_D; ++x)
+            u_ab0 += z6(0, 0, 0, x) * u6(x, 0, 0, 0);
+          val.scalar = pBA(0, 0, 0, 0) * pDC(0, 0, 0, 0) * u_ab0;
+        }
+        else
+        {
+          val.vec.resize(total);
+          for (int d = 0; d < rhoACmax; ++d)
+            for (int c = 0; c < rhoABCDmax; ++c)
+              for (int a = 0; a < rhoABmax; ++a)
+                for (int b = 0; b < rhoCDmax; ++b)
+                {
+                  double s = 0.0;
+                  for (int ap = 0; ap < rhoABmax; ++ap)
+                    for (int bp = 0; bp < rhoCDmax; ++bp)
+                    {
+                      double u_ab0 = 0.0;
+                      for (int x = 0; x < rAB_D; ++x)
+                        u_ab0 += z6(0, 0, ap, x) * u6(x, d, bp, c);
+                      s += pBA(0, ap, 0, a) * pDC(0, bp, 0, b) * u_ab0;
+                    }
+                  const size_t idx =
+                      ((static_cast<size_t>(d) * rhoABCDmax + c) * rhoABmax + a) *
+                          rhoCDmax +
+                      b;
+                  val.vec[idx] = s;
+                }
+        }
+        auto [it, _] = cache.bd0.emplace(key, std::move(val));
+        return it->second.ptr();
+      }
+      // ABCD = 0 -> CD = AB*, BD = AC*, unique intermediate ABC = D*.
+      {
+        const KeyU3_6 key = make_key_u3_6(A, B, C, D, AB, AC);
+        if (auto it = cache.abcd0.find(key); it != cache.abcd0.end())
+          return it->second.ptr();
+        const u3::irrep ABC = D.conjugate();
+        const int x_max = u3::Rho(AC, B, ABC);
+        const int y_max = u3::Rho(AB, C, ABC);
+        const auto u6_1 = u3::u3u6db().get_U3U6(
+            AC, B, z3, D, ABC, x_max, 1, BD, rhoBDmax, 1);
+        const auto u6_2 = u3::u3u6db().get_U3U6(
+            AB, C, z3, D, ABC, y_max, 1, CD, rhoCDmax, 1);
+        const auto z6 = u3::u3z6db().get_U3Z6(
+            B, A, ABC, C, AB, rhoABmax, y_max, AC, rhoACmax, x_max);
+        CoeffsVal val;
+        const size_t total =
+            static_cast<size_t>(rhoACmax) * rhoBDmax * rhoABmax * rhoCDmax;
+        if (total == 1)
+        {
+          double s = 0.0;
+          for (int x = 0; x < x_max; ++x)
+            for (int y = 0; y < y_max; ++y)
+              s += z6(0, y, 0, x) * u6_1(x, 0, 0, 0) * u6_2(y, 0, 0, 0);
+          val.scalar = s;
+        }
+        else
+        {
+          val.vec.resize(total);
+          for (int d = 0; d < rhoACmax; ++d)
+            for (int e = 0; e < rhoBDmax; ++e)
+              for (int a = 0; a < rhoABmax; ++a)
+                for (int b = 0; b < rhoCDmax; ++b)
+                {
+                  double s = 0.0;
+                  for (int x = 0; x < x_max; ++x)
+                    for (int y = 0; y < y_max; ++y)
+                      s += z6(a, y, d, x) * u6_1(x, 0, e, 0) * u6_2(y, 0, b, 0);
+                  const size_t idx =
+                      ((static_cast<size_t>(d) * rhoBDmax + e) * rhoABmax + a) *
+                          rhoCDmax +
+                      b;
+                  val.vec[idx] = s;
+                }
+        }
+        auto [it, _] = cache.abcd0.emplace(key, std::move(val));
+        return it->second.ptr();
+      }
+    }
 
     const KeyU3_9 key{
         pack8((uint8_t)A.lam(), (uint8_t)A.mu(),
@@ -379,7 +760,22 @@ namespace U3xU4::rme_detail
     return it->second.ptr();
   }
 
+  inline const double* fetch_U3U9(
+      const u3::irrep& A, const u3::irrep& B, const u3::irrep& C,
+      const u3::irrep& D, const u3::irrep& AB, const u3::irrep& CD,
+      const u3::irrep& AC, const u3::irrep& BD, const u3::irrep& ABCD,
+      int rhoACmax, int rhoBDmax, int rhoABCDmax,
+      int rhoABmax, int rhoCDmax, int rhoACBDmax)
+  {
+    thread_local U3U9ThreadCache cache;
+    cache.sync();
+    return fetch_U3U9(cache, A, B, C, D, AB, CD, AC, BD, ABCD,
+                      rhoACmax, rhoBDmax, rhoABCDmax,
+                      rhoABmax, rhoCDmax, rhoACBDmax);
+  }
+
   inline const double* fetch_U4U9(
+      U4U9ThreadCache& cache,
       const u4::irrep& A, const u4::irrep& B, const u4::irrep& C,
       const u4::irrep& D, const u4::irrep& AB, const u4::irrep& CD,
       const u4::irrep& AC, const u4::irrep& BD, const u4::irrep& ABCD,
@@ -400,30 +796,8 @@ namespace U3xU4::rme_detail
                  etaABmax * etaCDmax * etaACBDmax == m * m);
       return identity_matrix_ptr(m);
     }
-
-    struct U4U9ThreadCache
-    {
-      boost::unordered_flat_map<KeyU4_6, CoeffsVal, HashKeyU4_6> d0_z6;
-      boost::unordered_flat_map<KeyU4_6, CoeffsVal, HashKeyU4_6> b0_u6;
-      boost::unordered_flat_map<KeyU4_6, CoeffsVal, HashKeyU4_6> c0_u6;
-      boost::unordered_flat_map<KeyU4_9, CoeffsVal, HashKeyU4_9> general;
-      uint64_t epoch = 0;
-
-      void sync()
-      {
-        const uint64_t ep = u9_cache_epoch();
-        if (ep != epoch)
-        {
-          d0_z6.clear();
-          b0_u6.clear();
-          c0_u6.clear();
-          general.clear();
-          epoch = ep;
-        }
-      }
-    };
-    thread_local U4U9ThreadCache cache;
-    cache.sync();
+    if (zA && zD && etaABCDmax == 1)
+      return scalar_sign_ptr(u4::detail::phi4(B, C, ABCD));
 
     if (zD)
     {
@@ -461,6 +835,289 @@ namespace U3xU4::rme_detail
                                  etaABmax, etaABCDmax, etaBDmax, etaACBDmax));
       return it->second.ptr();
     }
+    if (zA)
+    {
+      const KeyU4_6 key = make_key_u4_6(C, D, ABCD, B, CD, BD);
+      if (auto it = cache.a0_z6.find(key); it != cache.a0_z6.end())
+        return it->second.ptr();
+      const auto z6_core = u4::u4z6db().get_U4Z6(
+          C, D, ABCD, B, CD, etaCDmax, etaABCDmax, BD, etaBDmax, etaACBDmax);
+      CoeffsVal val;
+      const size_t total =
+          static_cast<size_t>(etaBDmax) * etaABCDmax * etaCDmax * etaACBDmax;
+      if (total == 1)
+      {
+        val.scalar = u4::detail::phi4(C, D, CD) *
+                     u4::detail::phi4(B, CD, ABCD) *
+                     u4::detail::phi4(D, B, BD) *
+                     u4::detail::phi4(BD, C, ABCD) * z6_core.data()[0];
+      }
+      else
+      {
+        const auto pCD = get_u4phi(C, D, CD, etaCDmax);
+        const auto pBCD = get_u4phi(B, CD, ABCD, etaABCDmax);
+        const auto pDB = get_u4phi(D, B, BD, etaBDmax);
+        const auto pBDC = get_u4phi(BD, C, ABCD, etaACBDmax);
+        val.vec.resize(total);
+        for (int e = 0; e < etaBDmax; ++e)
+          for (int c = 0; c < etaABCDmax; ++c)
+            for (int b = 0; b < etaCDmax; ++b)
+              for (int f = 0; f < etaACBDmax; ++f)
+              {
+                double s = 0.0;
+                for (int bp = 0; bp < etaCDmax; ++bp)
+                  for (int cp = 0; cp < etaABCDmax; ++cp)
+                    for (int ep = 0; ep < etaBDmax; ++ep)
+                      for (int fp = 0; fp < etaACBDmax; ++fp)
+                        s += pCD(0, b, 0, bp) * pBCD(0, c, 0, cp) *
+                             z6_core(bp, cp, ep, fp) *
+                             pDB(0, ep, 0, e) * pBDC(0, fp, 0, f);
+                const size_t idx =
+                    ((static_cast<size_t>(e) * etaABCDmax + c) * etaCDmax + b) *
+                        etaACBDmax +
+                    f;
+                val.vec[idx] = s;
+              }
+      }
+      auto [it, _] = cache.a0_z6.emplace(key, std::move(val));
+      return it->second.ptr();
+    }
+
+    const bool zAB = is_su4_scalar(AB);
+    const bool zAC = is_su4_scalar(AC);
+    const bool zCD = is_su4_scalar(CD);
+    const bool zBD = is_su4_scalar(BD);
+    const bool zABCD = is_su4_scalar(ABCD);
+
+    if (zAB || zAC || zCD || zBD || zABCD)
+    {
+      const u4::irrep z4(0, 0, 0);
+      if (zAB)
+      {
+        const KeyU4_6 key = make_key_u4_6(A, C, D, CD, AC, BD);
+        if (auto it = cache.ab0.find(key); it != cache.ab0.end())
+          return it->second.ptr();
+        const int eAC_B = u4::Eta(AC, B, C);
+        const auto z6 = u4::u4z6db().get_U4Z6(
+            B, A, C, C, z4, 1, 1, AC, etaACmax, eAC_B);
+        const auto u6 = u4::u4u6db().get_U4U6(
+            AC, B, CD, D, C, eAC_B, etaCDmax, BD, etaBDmax, etaACBDmax);
+        CoeffsVal val;
+        const size_t total =
+            static_cast<size_t>(etaACmax) * etaBDmax * etaCDmax * etaACBDmax;
+        if (total == 1)
+        {
+          double s = 0.0;
+          for (int x = 0; x < eAC_B; ++x) s += z6(0, 0, 0, x) * u6(x, 0, 0, 0);
+          val.scalar = s;
+        }
+        else
+        {
+          val.vec.resize(total);
+          for (int d = 0; d < etaACmax; ++d)
+            for (int e = 0; e < etaBDmax; ++e)
+              for (int b = 0; b < etaCDmax; ++b)
+                for (int f = 0; f < etaACBDmax; ++f)
+                {
+                  double s = 0.0;
+                  for (int x = 0; x < eAC_B; ++x)
+                    s += z6(0, 0, d, x) * u6(x, b, e, f);
+                  const size_t idx =
+                      ((static_cast<size_t>(d) * etaBDmax + e) * etaCDmax + b) *
+                          etaACBDmax +
+                      f;
+                  val.vec[idx] = s;
+                }
+        }
+        auto [it, _] = cache.ab0.emplace(key, std::move(val));
+        return it->second.ptr();
+      }
+      if (zAC)
+      {
+        const KeyU4_6 key = make_key_u4_6(A, B, D, AB, CD, BD);
+        if (auto it = cache.ac0.find(key); it != cache.ac0.end())
+          return it->second.ptr();
+        const int eAB_C = u4::Eta(AB, C, B);
+        const auto z6 = u4::u4z6db().get_U4Z6(
+            C, A, B, B, z4, 1, 1, AB, etaABmax, eAB_C);
+        const auto u6 = u4::u4u6db().get_U4U6(
+            AB, C, BD, D, B, eAB_C, etaBDmax, CD, etaCDmax, etaABCDmax);
+        CoeffsVal val;
+        const size_t total =
+            static_cast<size_t>(etaBDmax) * etaABCDmax * etaABmax * etaCDmax;
+        if (total == 1)
+        {
+          double s = 0.0;
+          for (int x = 0; x < eAB_C; ++x) s += z6(0, 0, 0, x) * u6(x, 0, 0, 0);
+          val.scalar = s;
+        }
+        else
+        {
+          val.vec.resize(total);
+          for (int e = 0; e < etaBDmax; ++e)
+            for (int c = 0; c < etaABCDmax; ++c)
+              for (int a = 0; a < etaABmax; ++a)
+                for (int b = 0; b < etaCDmax; ++b)
+                {
+                  double s = 0.0;
+                  for (int x = 0; x < eAB_C; ++x)
+                    s += z6(0, 0, a, x) * u6(x, e, b, c);
+                  const size_t idx =
+                      ((static_cast<size_t>(e) * etaABCDmax + c) * etaABmax + a) *
+                          etaCDmax +
+                      b;
+                  val.vec[idx] = s;
+                }
+        }
+        auto [it, _] = cache.ac0.emplace(key, std::move(val));
+        return it->second.ptr();
+      }
+      if (zCD)
+      {
+        const KeyU4_6 key = make_key_u4_6(A, B, C, AB, AC, BD);
+        if (auto it = cache.cd0.find(key); it != cache.cd0.end())
+          return it->second.ptr();
+        const int eAC_D = u4::Eta(AC, D, A);
+        const auto z6 = u4::u4z6db().get_U4Z6(
+            D, C, A, A, z4, 1, 1, AC, etaACmax, eAC_D);
+        const auto u6 = u4::u4u6db().get_U4U6(
+            AC, D, AB, B, A, eAC_D, etaABmax, BD, etaBDmax, etaACBDmax);
+        const auto pCA = get_u4phi(C, A, AC, etaACmax);
+        const auto pDB = get_u4phi(D, B, BD, etaBDmax);
+        CoeffsVal val;
+        const size_t total =
+            static_cast<size_t>(etaACmax) * etaBDmax * etaABmax * etaACBDmax;
+        if (total == 1)
+        {
+          double u_ab0 = 0.0;
+          for (int x = 0; x < eAC_D; ++x)
+            u_ab0 += z6(0, 0, 0, x) * u6(x, 0, 0, 0);
+          val.scalar = pCA(0, 0, 0, 0) * pDB(0, 0, 0, 0) * u_ab0;
+        }
+        else
+        {
+          val.vec.resize(total);
+          for (int d = 0; d < etaACmax; ++d)
+            for (int e = 0; e < etaBDmax; ++e)
+              for (int a = 0; a < etaABmax; ++a)
+                for (int f = 0; f < etaACBDmax; ++f)
+                {
+                  double s = 0.0;
+                  for (int dp = 0; dp < etaACmax; ++dp)
+                    for (int ep = 0; ep < etaBDmax; ++ep)
+                    {
+                      double u_ab0 = 0.0;
+                      for (int x = 0; x < eAC_D; ++x)
+                        u_ab0 += z6(0, 0, dp, x) * u6(x, a, ep, f);
+                      s += pCA(0, dp, 0, d) * pDB(0, ep, 0, e) * u_ab0;
+                    }
+                  const size_t idx =
+                      ((static_cast<size_t>(d) * etaBDmax + e) * etaABmax + a) *
+                          etaACBDmax +
+                      f;
+                  val.vec[idx] = s;
+                }
+        }
+        auto [it, _] = cache.cd0.emplace(key, std::move(val));
+        return it->second.ptr();
+      }
+      if (zBD)
+      {
+        const KeyU4_6 key = make_key_u4_6(A, B, C, AB, CD, AC);
+        if (auto it = cache.bd0.find(key); it != cache.bd0.end())
+          return it->second.ptr();
+        const int eAB_D = u4::Eta(AB, D, A);
+        const auto z6 = u4::u4z6db().get_U4Z6(
+            D, B, A, A, z4, 1, 1, AB, etaABmax, eAB_D);
+        const auto u6 = u4::u4u6db().get_U4U6(
+            AB, D, AC, C, A, eAB_D, etaACmax, CD, etaCDmax, etaABCDmax);
+        const auto pBA = get_u4phi(B, A, AB, etaABmax);
+        const auto pDC = get_u4phi(D, C, CD, etaCDmax);
+        CoeffsVal val;
+        const size_t total =
+            static_cast<size_t>(etaACmax) * etaABCDmax * etaABmax * etaCDmax;
+        if (total == 1)
+        {
+          double u_ab0 = 0.0;
+          for (int x = 0; x < eAB_D; ++x)
+            u_ab0 += z6(0, 0, 0, x) * u6(x, 0, 0, 0);
+          val.scalar = pBA(0, 0, 0, 0) * pDC(0, 0, 0, 0) * u_ab0;
+        }
+        else
+        {
+          val.vec.resize(total);
+          for (int d = 0; d < etaACmax; ++d)
+            for (int c = 0; c < etaABCDmax; ++c)
+              for (int a = 0; a < etaABmax; ++a)
+                for (int b = 0; b < etaCDmax; ++b)
+                {
+                  double s = 0.0;
+                  for (int ap = 0; ap < etaABmax; ++ap)
+                    for (int bp = 0; bp < etaCDmax; ++bp)
+                    {
+                      double u_ab0 = 0.0;
+                      for (int x = 0; x < eAB_D; ++x)
+                        u_ab0 += z6(0, 0, ap, x) * u6(x, d, bp, c);
+                      s += pBA(0, ap, 0, a) * pDC(0, bp, 0, b) * u_ab0;
+                    }
+                  const size_t idx =
+                      ((static_cast<size_t>(d) * etaABCDmax + c) * etaABmax + a) *
+                          etaCDmax +
+                      b;
+                  val.vec[idx] = s;
+                }
+        }
+        auto [it, _] = cache.bd0.emplace(key, std::move(val));
+        return it->second.ptr();
+      }
+      // ABCD = 0 -> CD = AB*, BD = AC*, unique intermediate ABC = D*.
+      {
+        const KeyU4_6 key = make_key_u4_6(A, B, C, D, AB, AC);
+        if (auto it = cache.abcd0.find(key); it != cache.abcd0.end())
+          return it->second.ptr();
+        const u4::irrep ABC = D.conjugate();
+        const int x_max = u4::Eta(AC, B, ABC);
+        const int y_max = u4::Eta(AB, C, ABC);
+        const auto u6_1 = u4::u4u6db().get_U4U6(
+            AC, B, z4, D, ABC, x_max, 1, BD, etaBDmax, 1);
+        const auto u6_2 = u4::u4u6db().get_U4U6(
+            AB, C, z4, D, ABC, y_max, 1, CD, etaCDmax, 1);
+        const auto z6 = u4::u4z6db().get_U4Z6(
+            B, A, ABC, C, AB, etaABmax, y_max, AC, etaACmax, x_max);
+        CoeffsVal val;
+        const size_t total =
+            static_cast<size_t>(etaACmax) * etaBDmax * etaABmax * etaCDmax;
+        if (total == 1)
+        {
+          double s = 0.0;
+          for (int x = 0; x < x_max; ++x)
+            for (int y = 0; y < y_max; ++y)
+              s += z6(0, y, 0, x) * u6_1(x, 0, 0, 0) * u6_2(y, 0, 0, 0);
+          val.scalar = s;
+        }
+        else
+        {
+          val.vec.resize(total);
+          for (int d = 0; d < etaACmax; ++d)
+            for (int e = 0; e < etaBDmax; ++e)
+              for (int a = 0; a < etaABmax; ++a)
+                for (int b = 0; b < etaCDmax; ++b)
+                {
+                  double s = 0.0;
+                  for (int x = 0; x < x_max; ++x)
+                    for (int y = 0; y < y_max; ++y)
+                      s += z6(a, y, d, x) * u6_1(x, 0, e, 0) * u6_2(y, 0, b, 0);
+                  const size_t idx =
+                      ((static_cast<size_t>(d) * etaBDmax + e) * etaABmax + a) *
+                          etaCDmax +
+                      b;
+                  val.vec[idx] = s;
+                }
+        }
+        auto [it, _] = cache.abcd0.emplace(key, std::move(val));
+        return it->second.ptr();
+      }
+    }
 
     const KeyU4_9 key{
         pack8((uint8_t)A.P1(), (uint8_t)A.P2(), (uint8_t)A.P3(),
@@ -486,5 +1143,19 @@ namespace U3xU4::rme_detail
     else val.vec.assign(d.begin(), d.end());
     auto [it, _] = cache.general.emplace(key, std::move(val));
     return it->second.ptr();
+  }
+
+  inline const double* fetch_U4U9(
+      const u4::irrep& A, const u4::irrep& B, const u4::irrep& C,
+      const u4::irrep& D, const u4::irrep& AB, const u4::irrep& CD,
+      const u4::irrep& AC, const u4::irrep& BD, const u4::irrep& ABCD,
+      int etaACmax, int etaBDmax, int etaABCDmax,
+      int etaABmax, int etaCDmax, int etaACBDmax)
+  {
+    thread_local U4U9ThreadCache cache;
+    cache.sync();
+    return fetch_U4U9(cache, A, B, C, D, AB, CD, AC, BD, ABCD,
+                      etaACmax, etaBDmax, etaABCDmax,
+                      etaABmax, etaCDmax, etaACBDmax);
   }
 } // namespace U3xU4::rme_detail

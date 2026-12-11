@@ -29,6 +29,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <string_view>
 #include <vector>
 
@@ -38,23 +39,18 @@
 #include <RME.h>
 #include <U3xU4ManyNucleonBasis.h>
 #include <U3xU4MultiShellTensors.h>
+#include <U3xU4MultiShellTensorsRME_contract.h>
+#include <U3xU4MultiShellTensorsRME_u9cache.h>
 #include <U3xU4SingleShellTensorsRME_Database.h>
 
 namespace U3xU4
 {
-  // Flat reusable buffer holding one intermediate or single-shell RME block.
-  struct RmeStepBuf
-  {
-    std::vector<double> data;
-    size_t af = 0, ai = 0, a0 = 0, rho = 0, eta = 0;
-  };
-
   // Per-thread flat-map cache for non-trivial single-shell RMEs, avoiding
   // shared_mutex / per-file mutex contention and vector copies in RME_db::get
-  // during OpenMP assembly. Instantiated inside #pragma omp parallel (one per
-  // thread) so string_view keys pointing into tensors' immutable filename_
-  // strings remain valid for the entire parallel region and memory is freed
-  // immediately on exit.
+  // during OpenMP assembly. Entries live in a pointer-stable std::deque so
+  // returned const RmeStepBuf* pointers stay valid across subsequent inserts
+  // (zero-copy hits in compute_RMEs_stream). Instantiated inside #pragma omp
+  // parallel so string_view keys remain valid and memory frees on region exit.
   struct SingleRmeThreadCache
   {
     struct Key
@@ -76,7 +72,8 @@ namespace U3xU4
       }
     };
 
-    boost::unordered_flat_map<Key, RmeStepBuf, KeyHash> map;
+    std::deque<RmeStepBuf> entries;
+    boost::unordered_flat_map<Key, const RmeStepBuf*, KeyHash> map;
 
     static uint64_t pack_gamma(const U3xU4::GammaElement& g)
     {
@@ -89,7 +86,7 @@ namespace U3xU4
               uint64_t(uint8_t(g.n44()));
     }
 
-    const RmeStepBuf& get(const U3xU4::SingleShellTensor& t,
+    const RmeStepBuf* get(const U3xU4::SingleShellTensor& t,
                           const U3xU4::GammaElement& f,
                           const U3xU4::GammaElement& i,
                           const U3xU4::Table_gelfand& labels,
@@ -107,9 +104,24 @@ namespace U3xU4
       buf.rho = rme.rhomax();
       buf.eta = rme.etamax();
       buf.data.assign(rme.data().begin(), rme.data().end());
-      auto [it, _] = map.emplace(key, std::move(buf));
-      return it->second;
+      const RmeStepBuf* ptr = &entries.emplace_back(std::move(buf));
+      map.emplace(key, ptr);
+      return ptr;
     }
+  };
+
+  // Explicit per-thread scratch & U9 caches for compute_RMEs_stream().
+  // Instantiated on the stack inside #pragma omp parallel to avoid GCC macOS
+  // emulated-TLS (__emutls_get_address) overhead and release memory on exit.
+  struct RmeComputeScratch
+  {
+    std::vector<RmeStepBuf> single_bufs;
+    std::vector<RmeStepBuf> prefix_bufs;
+    std::vector<const RmeStepBuf*> single_ptrs;
+    std::vector<size_t> branch_order;
+    rme_detail::RmeContractWorkspace ws;
+    rme_detail::U3U9ThreadCache u3u9_cache;
+    rme_detail::U4U9ThreadCache u4u9_cache;
   };
 
   // Selected surviving branch for streaming RME evaluation (post W pre-filter).
@@ -273,7 +285,8 @@ namespace U3xU4
                              size_t n_active,
                              BranchCallback on_branch,
                              void* ctx,
-                             SingleRmeThreadCache* single_cache = nullptr) const;
+                             SingleRmeThreadCache* single_cache = nullptr,
+                             RmeComputeScratch* scratch = nullptr) const;
 
     // Compute RMEs for all surviving branches into `out` (1-to-1 with
     // surviving_omega_idx). If `single_cache` is provided, non-trivial

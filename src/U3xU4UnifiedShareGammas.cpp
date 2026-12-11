@@ -344,7 +344,8 @@ namespace U3xU4
       size_t n_active,
       BranchCallback on_branch,
       void* ctx,
-      SingleRmeThreadCache* single_cache) const
+      SingleRmeThreadCache* single_cache,
+      RmeComputeScratch* scratch) const
   {
     assert(bra.gamma.size() == ket.gamma.size());
     assert(n_shells == ket.gamma.size());
@@ -355,27 +356,38 @@ namespace U3xU4
 
     const auto phase = uncoupling_phase(*this, bra, ket);
 
-    thread_local std::vector<RmeStepBuf> single_bufs;
-    thread_local std::vector<RmeStepBuf> prefix_bufs;
-    thread_local std::vector<uint8_t> single_ready;
-    thread_local std::vector<size_t> branch_order;
-    thread_local rme_detail::RmeContractWorkspace ws;
+    RmeComputeScratch* sc_ptr = scratch;
+    if (sc_ptr == nullptr)
+    {
+      thread_local RmeComputeScratch tl_scratch;
+      tl_scratch.u3u9_cache.sync();
+      tl_scratch.u4u9_cache.sync();
+      sc_ptr = &tl_scratch;
+    }
+    auto& sc = *sc_ptr;
+    auto& single_bufs = sc.single_bufs;
+    auto& prefix_bufs = sc.prefix_bufs;
+    auto& single_ptrs = sc.single_ptrs;
+    auto& branch_order = sc.branch_order;
+    auto& ws = sc.ws;
+    auto& u3u9_cache = sc.u3u9_cache;
+    auto& u4u9_cache = sc.u4u9_cache;
 
     if (single_bufs.size() < n_shells) single_bufs.resize(n_shells);
     if (prefix_bufs.size() < n_shells) prefix_bufs.resize(n_shells);
-    single_ready.assign(n_shells, 0);
+    single_ptrs.assign(n_shells, nullptr);
 
     constexpr double kSqrt2 = 1.4142135623730950488016887242097;
 
-    auto get_single = [&](size_t k) -> const RmeStepBuf&
+    auto get_single = [&](size_t k) -> const RmeStepBuf*
     {
-      if (!single_ready[k])
+      if (single_ptrs[k] == nullptr)
       {
-        auto& sb = single_bufs[k];
         const auto& f = bra.gamma[k];
         const auto& i = ket.gamma[k];
         if (is_identity_shell(k))
         {
+          auto& sb = single_bufs[k];
           const size_t amax = f.alphamax();
           assert(f == i);
           sb.af = amax;
@@ -385,6 +397,7 @@ namespace U3xU4
           sb.eta = 1;
           sb.data.assign(amax * amax, 0.0);
           for (size_t a = 0; a < amax; ++a) sb.data[a * amax + a] = 1.0;
+          single_ptrs[k] = &sb;
         }
         else
         {
@@ -395,37 +408,45 @@ namespace U3xU4
           // Analytical vacuum cases (matches RME_db::get special cases 3.1-3.4).
           if (A_f == 1 && A_i == 0)
           {
+            auto& sb = single_bufs[k];
             sb.af = sb.ai = sb.a0 = sb.rho = sb.eta = 1;
-            sb.data.assign(1, 1.0);
+            if (sb.data.empty()) sb.data.resize(1);
+            sb.data[0] = 1.0;
+            single_ptrs[k] = &sb;
           }
           else if (A_f == 0 && A_i == 1)
           {
+            auto& sb = single_bufs[k];
             const double n = static_cast<double>(T.shell());
             sb.af = sb.ai = sb.a0 = sb.rho = sb.eta = 1;
-            sb.data.assign(1, std::sqrt(2.0 * (n + 1.0) * (n + 2.0)));
+            if (sb.data.empty()) sb.data.resize(1);
+            sb.data[0] = std::sqrt(2.0 * (n + 1.0) * (n + 2.0));
+            single_ptrs[k] = &sb;
           }
           else if (A_f == 2 && A_i == 0)
           {
+            auto& sb = single_bufs[k];
             sb.af = sb.ai = sb.a0 = sb.rho = sb.eta = 1;
-            sb.data.assign(1, kSqrt2);
+            if (sb.data.empty()) sb.data.resize(1);
+            sb.data[0] = kSqrt2;
+            single_ptrs[k] = &sb;
           }
           else if (A_f == 0 && A_i == 2)
           {
+            auto& sb = single_bufs[k];
             sb.af = sb.ai = sb.a0 = sb.rho = sb.eta = 1;
-            sb.data.assign(1, -kSqrt2 * std::sqrt(static_cast<double>(i.dim())));
+            if (sb.data.empty()) sb.data.resize(1);
+            sb.data[0] = -kSqrt2 * std::sqrt(static_cast<double>(i.dim()));
+            single_ptrs[k] = &sb;
           }
           else if (single_cache != nullptr)
           {
-            const auto& cached = single_cache->get(T, f, i, labels, RMEdb);
-            sb.af = cached.af;
-            sb.ai = cached.ai;
-            sb.a0 = cached.a0;
-            sb.rho = cached.rho;
-            sb.eta = cached.eta;
-            sb.data.assign(cached.data.begin(), cached.data.end());
+            // Pointer-stable zero-copy hit directly into SingleRmeThreadCache.
+            single_ptrs[k] = single_cache->get(T, f, i, labels, RMEdb);
           }
           else
           {
+            auto& sb = single_bufs[k];
             auto rme = RMEdb.get(T, f, i, labels);
             assert(!rme.empty());
             sb.af = rme.afmax();
@@ -434,27 +455,23 @@ namespace U3xU4
             sb.rho = rme.rhomax();
             sb.eta = rme.etamax();
             sb.data.assign(rme.data().begin(), rme.data().end());
+            single_ptrs[k] = &sb;
           }
         }
-        single_ready[k] = 1;
       }
-      return single_bufs[k];
+      return single_ptrs[k];
     };
 
     // Leading spectator skip:
     // Every shell s < first_active is an identity operator with identical
     // bra/ket gammas and omegas, so the combined prefix RME across shells
     // [0 .. first_active - 1] is identically the P x P identity matrix.
+    // When first_active == 0, shell 0 is read directly via get_single(0)
+    // without copying into prefix_bufs[0].
+    const RmeStepBuf* s0_ptr = nullptr;
     if (first_active == 0)
     {
-      const auto& s0 = get_single(0);
-      auto& p0 = prefix_bufs[0];
-      p0.af = s0.af;
-      p0.ai = s0.ai;
-      p0.a0 = s0.a0;
-      p0.rho = s0.rho;
-      p0.eta = s0.eta;
-      p0.data.assign(s0.data.begin(), s0.data.end());
+      s0_ptr = get_single(0);
     }
     else
     {
@@ -531,8 +548,9 @@ namespace U3xU4
 
       for (size_t k = start_k; k < n_shells; ++k)
       {
-        const auto& RMEsR = get_single(k);
-        const auto& RMEsL = prefix_bufs[k - 1];
+        const RmeStepBuf& RMEsR = *get_single(k);
+        const RmeStepBuf& RMEsL =
+            (k == 1 && first_active == 0) ? *s0_ptr : prefix_bufs[k - 1];
 
         const U3xU4::irrep& A =
             (k > 1) ? ket.omega[k - 2].u3u4() : ket.gamma[0].u3u4();
@@ -557,7 +575,7 @@ namespace U3xU4
         const int rhoACBDmax = static_cast<int>(branch_rho_acbd(b, k - 1));
 
         const double* u3_ptr = rme_detail::fetch_U3U9(
-            A.u3(), B.u3(), C.u3(), D.u3(), AB.u3(), CD.u3(),
+            u3u9_cache, A.u3(), B.u3(), C.u3(), D.u3(), AB.u3(), CD.u3(),
             AC.u3(), BD.u3(), ABCD.u3(), rhoACmax, rhoBDmax,
             rhoABCDmax, rhoABmax, rhoCDmax, rhoACBDmax);
 
@@ -569,7 +587,7 @@ namespace U3xU4
         const int etaACBDmax = static_cast<int>(branch_eta_acbd(b, k - 1));
 
         const double* u4_ptr = rme_detail::fetch_U4U9(
-            A.u4(), B.u4(), C.u4(), D.u4(), AB.u4(), CD.u4(),
+            u4u9_cache, A.u4(), B.u4(), C.u4(), D.u4(), AB.u4(), CD.u4(),
             AC.u4(), BD.u4(), ABCD.u4(), etaACmax, etaBDmax,
             etaABCDmax, etaABmax, etaCDmax, etaACBDmax);
 
@@ -584,7 +602,8 @@ namespace U3xU4
 
       prev_omega = &cur_omega;
 
-      const auto& fin = prefix_bufs[n_shells - 1];
+      const RmeStepBuf& fin =
+          (n_shells == 1) ? *s0_ptr : prefix_bufs[n_shells - 1];
       on_branch(ctx, active_idx, fin, phase);
     }
   }
@@ -620,12 +639,12 @@ namespace U3xU4
       assert(fin.af == c->bra_amax);
       assert(fin.ai == c->ket_amax);
       assert(fin.a0 == c->self->tensor_alphamax(c->self->surviving_omega_idx[b]));
-      std::vector<double> rmes_out(fin.data.size());
+      const size_t n = fin.len();
+      std::vector<double> rmes_out(n);
       if (phase == -1)
-        for (size_t i = 0; i < fin.data.size(); ++i) rmes_out[i] = -fin.data[i];
+        for (size_t i = 0; i < n; ++i) rmes_out[i] = -fin.data[i];
       else
-        std::memcpy(rmes_out.data(), fin.data.data(),
-                    fin.data.size() * sizeof(double));
+        std::memcpy(rmes_out.data(), fin.data.data(), n * sizeof(double));
       (*c->out)[b] = sam::RME(std::move(rmes_out), fin.af, fin.ai, fin.a0,
                               fin.rho, fin.eta);
     };

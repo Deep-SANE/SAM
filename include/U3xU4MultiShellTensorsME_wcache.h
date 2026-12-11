@@ -37,6 +37,8 @@
 #include <boost/unordered/unordered_flat_map.hpp>
 
 #include <RME.h>
+#include <U3SO3xU3SO3.h>
+#include <U4SU2SU2xU4SU2SU2.h>
 #include <U3xU4MultiShellTensorsME_helpers.h>
 #include <U3xU4UnifiedShareGammas.h>
 
@@ -93,6 +95,21 @@ namespace U3xU4
     size_t cached_doubles = 0;
     static constexpr size_t kMaxCachedDoubles = 4'000'000; // ~32 MB per thread cap
 
+    // Block-local U3->SO(3) and U4->SU(2)xSU(2) Wigner coupling caches
+    // (explicit per-thread members, zero emulated-TLS overhead, cleared on
+    // block change and freed on parallel-region exit).
+    using U3SO3Key = std::array<uint8_t, 9>;
+    using U3SO3Val =
+        decltype(u3::wigU3SO3db().get_U3SO3(0, 0, 0, 0, 0, 0, 0, 0, 0));
+    using U4SU2SU2Key = std::array<uint8_t, 15>;
+    using U4SU2SU2Val = decltype(u4::wigU4SU2SU2db().get_U4SU2SU2(
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+    boost::unordered_flat_map<U3SO3Key, U3SO3Val, boost::hash<U3SO3Key>>
+        u3so3_cache;
+    boost::unordered_flat_map<U4SU2SU2Key, U4SU2SU2Val,
+                              boost::hash<U4SU2SU2Key>>
+        u4su2su2_cache;
+
     // Reusable scratch buffers for cache-miss builds and M > 1 GEMM output.
     std::vector<int32_t> col_map;
     std::vector<WActiveCol> touched_cols;
@@ -107,8 +124,47 @@ namespace U3xU4
         map.clear();
         entries.resize(1);
         cached_doubles = 0;
+        u3so3_cache.clear();
+        u4su2su2_cache.clear();
         cur_block = blk;
       }
+    }
+
+    template <class U3DB>
+    const U3SO3Val& get_u3so3(U3DB& db, int a, int b, int c, int d, int e,
+                              int f, int g, int h, int i)
+    {
+      const U3SO3Key k{static_cast<uint8_t>(a), static_cast<uint8_t>(b),
+                       static_cast<uint8_t>(c), static_cast<uint8_t>(d),
+                       static_cast<uint8_t>(e), static_cast<uint8_t>(f),
+                       static_cast<uint8_t>(g), static_cast<uint8_t>(h),
+                       static_cast<uint8_t>(i)};
+      if (auto it = u3so3_cache.find(k); it != u3so3_cache.end())
+        return it->second;
+      return u3so3_cache
+          .emplace(k, db.get_U3SO3(a, b, c, d, e, f, g, h, i))
+          .first->second;
+    }
+
+    template <class U4DB>
+    const U4SU2SU2Val& get_u4su2su2(U4DB& db, int a, int b, int c, int d, int e,
+                                    int f, int g, int h, int i, int j,
+                                    int k, int l, int m, int n, int o)
+    {
+      const U4SU2SU2Key key{static_cast<uint8_t>(a), static_cast<uint8_t>(b),
+                            static_cast<uint8_t>(c), static_cast<uint8_t>(d),
+                            static_cast<uint8_t>(e), static_cast<uint8_t>(f),
+                            static_cast<uint8_t>(g), static_cast<uint8_t>(h),
+                            static_cast<uint8_t>(i), static_cast<uint8_t>(j),
+                            static_cast<uint8_t>(k), static_cast<uint8_t>(l),
+                            static_cast<uint8_t>(m), static_cast<uint8_t>(n),
+                            static_cast<uint8_t>(o)};
+      if (auto it = u4su2su2_cache.find(key); it != u4su2su2_cache.end())
+        return it->second;
+      return u4su2su2_cache
+          .emplace(key,
+                   db.get_U4SU2SU2(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o))
+          .first->second;
     }
 
     // Evict between tensors (never mid-tensor) so entry IDs collected during
@@ -186,13 +242,13 @@ namespace U3xU4
                             bra_LL, bra_SS, bra_JJ});
             if (std::fabs(cgcU2) < 1e-12) continue;
 
-            const auto& cgcU3 = cached_U3SO3(wigU3SO3db,
+            const auto& cgcU3 = get_u3so3(wigU3SO3db,
                 ket_irr.lam(), ket_irr.mu(), ket_LL / 2,
                 irr.lam(), irr.mu(), LL / 2,
                 bra_irr.lam(), bra_irr.mu(), bra_LL / 2);
             if (cgcU3.empty()) continue;
 
-            const auto& cgcU4 = cached_U4SU2SU2(wigU4SU2SU2db,
+            const auto& cgcU4 = get_u4su2su2(wigU4SU2SU2db,
                 ket_irr.P1(), ket_irr.P2(), ket_irr.P3(), ket_SS, ket_TT,
                 irr.P1(), irr.P2(), irr.P3(), SS, TT,
                 bra_irr.P1(), bra_irr.P2(), bra_irr.P3(), bra_SS, bra_TT);
@@ -503,6 +559,7 @@ namespace U3xU4
       U3DB& wigU3SO3db, U4DB& wigU4SU2SU2db,
       U3xU4::UnifiedShareGammas& uT_view,
       U3xU4::SingleRmeThreadCache& single_rme_cache,
+      U3xU4::RmeComputeScratch& rme_scratch,
       U3xU4::WBlockCache& w_cache,
       double* MEs)
   {
@@ -598,7 +655,8 @@ namespace U3xU4
       uT_view.compute_RMEs_stream(ubra, uket, gelfand_labels, RMEdb,
                                   uT_view.active_branches.data(),
                                   uT_view.active_branches.size(),
-                                  on_branch, &sctx, &single_rme_cache);
+                                  on_branch, &sctx, &single_rme_cache,
+                                  &rme_scratch);
       ASM_TOC(rme, _t_rme);
     }
   }

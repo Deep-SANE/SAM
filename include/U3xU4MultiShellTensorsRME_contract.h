@@ -22,7 +22,17 @@
 
 #include <Eigen/Dense>
 
-#include <U3xU4UnifiedShareGammas.h>
+namespace U3xU4
+{
+  // Flat reusable buffer holding one intermediate or single-shell RME block.
+  struct RmeStepBuf
+  {
+    std::vector<double> data;
+    size_t af = 0, ai = 0, a0 = 0, rho = 0, eta = 0;
+
+    size_t len() const { return af * ai * a0 * rho * eta; }
+  };
+} // namespace U3xU4
 
 namespace U3xU4::rme_detail
 {

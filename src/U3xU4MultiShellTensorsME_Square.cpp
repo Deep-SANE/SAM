@@ -401,6 +401,7 @@ namespace U3xU4
 #endif
       U3xU4::WBlockCache w_cache;
       U3xU4::SingleRmeThreadCache single_rme_cache;
+      U3xU4::RmeComputeScratch rme_scratch;
       U3xU4::IrrepUnifier iu;
       U3xU4::UnifiedShareGammas uT_view;
       std::vector<double> MEs;
@@ -424,8 +425,7 @@ namespace U3xU4
           if (bra_id < ket_id) continue;
 #endif
 
-          g_asm_block = block_id_of_ci[ci];
-          w_cache.set_block(g_asm_block);
+          w_cache.set_block(block_id_of_ci[ci]);
 
           const auto& tensors2 = connected_tensors[connected_tensors_id];
 
@@ -468,7 +468,7 @@ namespace U3xU4
               ket_labels, ket_amax, ket_dim,
               cgcJ, JJ, JJ_opt, JJ, MMT, MMT_opt, MMT,
               gelfand_labels, RMEdb, cgcs, racah9, wigU3SO3db, wigU4SU2SU2db,
-              uT_view, single_rme_cache, w_cache, MEs.data());
+              uT_view, single_rme_cache, rme_scratch, w_cache, MEs.data());
 
           for (size_t i = 0; i < R; ++i)
           {
