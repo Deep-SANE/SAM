@@ -305,13 +305,17 @@ namespace U3xU4
     return res;
   }
 
-  // Precompute active-shell bitmask and first active shell for each tensor.
+  // Precompute active-shell bitmask, first active shell, lexicographically
+  // sorted Omega branch order, and per-branch tensor alphamax for each tensor.
   // Used in prep (spectator-shell mismatch filter) and compute (early Pass-3
-  // rejection before calling UnifiedShareGammas::unify).
+  // rejection, zero-sort prefix-sharing branch order, and W pre-filtering).
   struct TensorShellInfo
   {
     std::vector<uint32_t> shell_mask;
     std::vector<uint8_t> first_shell;
+    std::vector<uint32_t> branch_offset; // size = tensors.size() + 1
+    std::vector<uint32_t> branch_perm;   // sorted orig_idx per tensor
+    std::vector<uint32_t> branch_amax;   // alphamax indexed by offset + orig_idx
   };
 
   template <typename TensorType>
@@ -319,9 +323,25 @@ namespace U3xU4
       const std::vector<TensorType>& tensors)
   {
     TensorShellInfo info;
-    info.shell_mask.resize(tensors.size(), 0);
-    info.first_shell.resize(tensors.size(), 255);
-    for (size_t i = 0; i < tensors.size(); ++i)
+    const size_t n_tensors = tensors.size();
+    info.shell_mask.resize(n_tensors, 0);
+    info.first_shell.resize(n_tensors, 255);
+    info.branch_offset.resize(n_tensors + 1, 0);
+
+    size_t total_branches = 0;
+    for (size_t i = 0; i < n_tensors; ++i)
+    {
+      info.branch_offset[i] = static_cast<uint32_t>(total_branches);
+      if constexpr (std::is_same_v<TensorType, MultiShellTensor_ShareGammas_phys>)
+        total_branches += tensors[i].Omegas_LLSSTTstrengths().size();
+      else
+        total_branches += 1;
+    }
+    info.branch_offset[n_tensors] = static_cast<uint32_t>(total_branches);
+    info.branch_perm.resize(total_branches);
+    info.branch_amax.resize(total_branches);
+
+    for (size_t i = 0; i < n_tensors; ++i)
     {
       const auto& gammas = tensors[i].Gammas();
       uint32_t mask = 0;
@@ -333,6 +353,45 @@ namespace U3xU4
       info.shell_mask[i] = mask;
       if (!gammas.empty())
         info.first_shell[i] = static_cast<uint8_t>(gammas[0].shell());
+
+      const uint32_t base = info.branch_offset[i];
+      if constexpr (std::is_same_v<TensorType, MultiShellTensor_ShareGammas_phys>)
+      {
+        const auto& branches = tensors[i].Omegas_LLSSTTstrengths();
+        const size_t nb = branches.size();
+        for (size_t b = 0; b < nb; ++b)
+        {
+          info.branch_perm[base + b] = static_cast<uint32_t>(b);
+          info.branch_amax[base + b] = static_cast<uint32_t>(
+              U3xU4::alphamax(gammas, branches[b].first));
+        }
+        if (nb > 1)
+        {
+          std::sort(info.branch_perm.begin() + base,
+                    info.branch_perm.begin() + base + nb,
+                    [&](uint32_t ba, uint32_t bb)
+          {
+            const auto& oa = branches[ba].first;
+            const auto& ob = branches[bb].first;
+            for (size_t m = 0; m < oa.size(); ++m)
+            {
+              if (oa[m].u3u4() != ob[m].u3u4())
+                return oa[m].u3u4() < ob[m].u3u4();
+              if (oa[m].rhomax() != ob[m].rhomax())
+                return oa[m].rhomax() < ob[m].rhomax();
+              if (oa[m].etamax() != ob[m].etamax())
+                return oa[m].etamax() < ob[m].etamax();
+            }
+            return false;
+          });
+        }
+      }
+      else
+      {
+        info.branch_perm[base] = 0;
+        info.branch_amax[base] = static_cast<uint32_t>(
+            U3xU4::alphamax(gammas, tensors[i].Omegas()));
+      }
     }
     return info;
   }

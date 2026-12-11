@@ -403,7 +403,6 @@ namespace U3xU4
       U3xU4::SingleRmeThreadCache single_rme_cache;
       U3xU4::IrrepUnifier iu;
       U3xU4::UnifiedShareGammas uT_view;
-      std::vector<sam::RME> RMEs_buf;
       std::vector<double> MEs;
       size_t cached_bra_id = static_cast<size_t>(-1);
       ManyNucleonBasis::Irrep bra;
@@ -462,14 +461,14 @@ namespace U3xU4
           MEs.assign(R * C, 0.0);
 
           accumulate_pair_tensors(
-              tensors, tensors2, tensor_shell_info.first_shell, max_first_shell,
+              tensors, tensors2, tensor_shell_info, max_first_shell,
               ubra, uket, bra_irr, ket_irr,
               label_ids[bra_id], label_ids[ket_id],
               bra_labels, bra_amax, bra_dim,
               ket_labels, ket_amax, ket_dim,
               cgcJ, JJ, JJ_opt, JJ, MMT, MMT_opt, MMT,
               gelfand_labels, RMEdb, cgcs, racah9, wigU3SO3db, wigU4SU2SU2db,
-              uT_view, single_rme_cache, w_cache, RMEs_buf, MEs.data());
+              uT_view, single_rme_cache, w_cache, MEs.data());
 
           for (size_t i = 0; i < R; ++i)
           {

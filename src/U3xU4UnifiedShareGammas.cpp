@@ -91,7 +91,8 @@ namespace U3xU4
                     GetOmega&& get_omega,
                     const ManyNucleonBasis::Irrep& bra,
                     const ManyNucleonBasis::Irrep& ket,
-                    bool prevalidated)
+                    bool prevalidated,
+                    const uint32_t* branch_perm)
     {
       const auto& b_gamma = bra.gamma;
       const auto& b_omega = bra.omega;
@@ -108,6 +109,7 @@ namespace U3xU4
       u.n_shells = ns;
       u.first_dep_i = 0;
       u.dep_stride = 0;
+      u.branches_sorted = (branch_perm != nullptr);
       u.surviving_omega_idx.clear();
       u.rho_acbd.clear();
       u.eta_acbd.clear();
@@ -162,8 +164,9 @@ namespace U3xU4
       if (n_omega == 0)
       {
         u.surviving_omega_idx.reserve(n_branches_in);
-        for (size_t b = 0; b < n_branches_in; ++b)
-          u.surviving_omega_idx.push_back(static_cast<uint32_t>(b));
+        for (size_t k = 0; k < n_branches_in; ++k)
+          u.surviving_omega_idx.push_back(
+              (branch_perm != nullptr) ? branch_perm[k] : static_cast<uint32_t>(k));
         return true;
       }
 
@@ -213,8 +216,9 @@ namespace U3xU4
       if (dep_stride == 0)
       {
         u.surviving_omega_idx.reserve(n_branches_in);
-        for (size_t b = 0; b < n_branches_in; ++b)
-          u.surviving_omega_idx.push_back(static_cast<uint32_t>(b));
+        for (size_t k = 0; k < n_branches_in; ++k)
+          u.surviving_omega_idx.push_back(
+              (branch_perm != nullptr) ? branch_perm[k] : static_cast<uint32_t>(k));
         return true;
       }
 
@@ -229,9 +233,11 @@ namespace U3xU4
       size_t last_fail_m = 0;
       const U3xU4::irrep* last_fail_irr = nullptr;
 
-      for (size_t b = 0; b < n_branches_in; ++b)
+      for (size_t k = 0; k < n_branches_in; ++k)
       {
-        const auto& Omega = get_omega(b);
+        const uint32_t orig_idx =
+            (branch_perm != nullptr) ? branch_perm[k] : static_cast<uint32_t>(k);
+        const auto& Omega = get_omega(orig_idx);
         assert(Omega.size() + 1 == ng);
 
         if (last_fail_irr != nullptr &&
@@ -281,7 +287,7 @@ namespace U3xU4
 
         if (couple)
         {
-          u.surviving_omega_idx.push_back(static_cast<uint32_t>(b));
+          u.surviving_omega_idx.push_back(orig_idx);
           const size_t old_sz = u.rho_acbd.size();
           u.rho_acbd.resize(old_sz + dep_stride);
           u.eta_acbd.resize(old_sz + dep_stride);
@@ -301,7 +307,8 @@ namespace U3xU4
   bool UnifiedShareGammas::unify(const MultiShellTensor_ShareGammas_phys& T,
                                  const ManyNucleonBasis::Irrep& bra,
                                  const ManyNucleonBasis::Irrep& ket,
-                                 bool prevalidated)
+                                 bool prevalidated,
+                                 const uint32_t* branch_perm)
   {
     gammas_ptr = &T.Gammas();
     share_tensor = &T;
@@ -310,13 +317,14 @@ namespace U3xU4
     return unify_impl(*this, T.Gammas(), branches.size(),
                       [&](size_t b) -> const OmegaElements&
                       { return branches[b].first; },
-                      bra, ket, prevalidated);
+                      bra, ket, prevalidated, branch_perm);
   }
 
   bool UnifiedShareGammas::unify(const MultiShellTensor_phys& T,
                                  const ManyNucleonBasis::Irrep& bra,
                                  const ManyNucleonBasis::Irrep& ket,
-                                 bool prevalidated)
+                                 bool prevalidated,
+                                 const uint32_t* branch_perm)
   {
     gammas_ptr = &T.Gammas();
     share_tensor = nullptr;
@@ -324,25 +332,27 @@ namespace U3xU4
     return unify_impl(*this, T.Gammas(), 1,
                       [&](size_t) -> const OmegaElements&
                       { return T.Omegas(); },
-                      bra, ket, prevalidated);
+                      bra, ket, prevalidated, branch_perm);
   }
 
-  void UnifiedShareGammas::compute_RMEs(const ManyNucleonBasis::Irrep& bra,
-                                        const ManyNucleonBasis::Irrep& ket,
-                                        const U3xU4::Table_gelfand& labels,
-                                        U3xU4::RME_db& RMEdb,
-                                        std::vector<sam::RME>& out,
-                                        SingleRmeThreadCache* single_cache) const
+  void UnifiedShareGammas::compute_RMEs_stream(
+      const ManyNucleonBasis::Irrep& bra,
+      const ManyNucleonBasis::Irrep& ket,
+      const U3xU4::Table_gelfand& labels,
+      U3xU4::RME_db& RMEdb,
+      const ActiveBranch* active,
+      size_t n_active,
+      BranchCallback on_branch,
+      void* ctx,
+      SingleRmeThreadCache* single_cache) const
   {
     assert(bra.gamma.size() == ket.gamma.size());
     assert(n_shells == ket.gamma.size());
     assert(bra.omega.size() == ket.omega.size());
     assert(ket.gamma.size() == ket.omega.size() + 1);
 
-    const size_t n_br = surviving_omega_idx.size();
-    const size_t n_omega = bra.omega.size();
+    if (n_active == 0) return;
 
-    out.resize(n_br);
     const auto phase = uncoupling_phase(*this, bra, ket);
 
     thread_local std::vector<RmeStepBuf> single_bufs;
@@ -467,22 +477,27 @@ namespace U3xU4
       for (size_t a = 0; a < P; ++a) p.data[a * P + a] = 1.0;
     }
 
-    // Order surviving branches lexicographically by original Omega chain to
-    // maximize prefix sharing while writing results back to original slot out[b].
-    branch_order.resize(n_br);
-    for (size_t b = 0; b < n_br; ++b) branch_order[b] = b;
-    if (n_br > 2)
+    // When unify() did not receive a pre-sorted branch_perm, sort active
+    // branches lexicographically by original Omega chain to maximize prefix reuse.
+    const bool need_sort = (!branches_sorted && n_active > 2);
+    if (need_sort)
     {
+      branch_order.resize(n_active);
+      for (size_t a = 0; a < n_active; ++a) branch_order[a] = a;
       std::sort(branch_order.begin(), branch_order.end(),
-                [&](size_t ba, size_t bb)
+                [&](size_t aa, size_t ab)
       {
-        const auto& oa = orig_omega(surviving_omega_idx[ba]);
-        const auto& ob = orig_omega(surviving_omega_idx[bb]);
+        const auto& oa =
+            orig_omega(surviving_omega_idx[active[aa].surviving_pos]);
+        const auto& ob =
+            orig_omega(surviving_omega_idx[active[ab].surviving_pos]);
         for (size_t m = 0; m < oa.size(); ++m)
         {
           if (oa[m].u3u4() != ob[m].u3u4()) return oa[m].u3u4() < ob[m].u3u4();
-          if (oa[m].rhomax() != ob[m].rhomax()) return oa[m].rhomax() < ob[m].rhomax();
-          if (oa[m].etamax() != ob[m].etamax()) return oa[m].etamax() < ob[m].etamax();
+          if (oa[m].rhomax() != ob[m].rhomax())
+            return oa[m].rhomax() < ob[m].rhomax();
+          if (oa[m].etamax() != ob[m].etamax())
+            return oa[m].etamax() < ob[m].etamax();
         }
         return false;
       });
@@ -490,9 +505,10 @@ namespace U3xU4
 
     const U3xU4::OmegaElements* prev_omega = nullptr;
 
-    for (size_t pos = 0; pos < n_br; ++pos)
+    for (size_t idx = 0; idx < n_active; ++idx)
     {
-      const size_t b = branch_order[pos];
+      const size_t active_idx = need_sort ? branch_order[idx] : idx;
+      const size_t b = active[active_idx].surviving_pos;
       const uint32_t orig_idx = surviving_omega_idx[b];
       const auto& cur_omega = orig_omega(orig_idx);
 
@@ -569,18 +585,52 @@ namespace U3xU4
       prev_omega = &cur_omega;
 
       const auto& fin = prefix_bufs[n_shells - 1];
-      assert(fin.af == alphamax(bra.gamma, bra.omega));
-      assert(fin.ai == alphamax(ket.gamma, ket.omega));
-      assert(fin.a0 == tensor_alphamax(orig_idx));
+      on_branch(ctx, active_idx, fin, phase);
+    }
+  }
 
+  void UnifiedShareGammas::compute_RMEs(const ManyNucleonBasis::Irrep& bra,
+                                        const ManyNucleonBasis::Irrep& ket,
+                                        const U3xU4::Table_gelfand& labels,
+                                        U3xU4::RME_db& RMEdb,
+                                        std::vector<sam::RME>& out,
+                                        SingleRmeThreadCache* single_cache) const
+  {
+    const size_t n_br = surviving_omega_idx.size();
+    out.resize(n_br);
+    if (n_br == 0) return;
+
+    std::vector<ActiveBranch> all(n_br);
+    for (size_t b = 0; b < n_br; ++b)
+      all[b] = {static_cast<uint32_t>(b), 0u};
+
+    struct CollectCtx
+    {
+      const UnifiedShareGammas* self;
+      std::vector<sam::RME>* out;
+      size_t bra_amax;
+      size_t ket_amax;
+    };
+    CollectCtx cctx{this, &out, alphamax(bra.gamma, bra.omega),
+                    alphamax(ket.gamma, ket.omega)};
+
+    auto emit = [](void* raw, size_t b, const RmeStepBuf& fin, int8_t phase)
+    {
+      auto* c = static_cast<CollectCtx*>(raw);
+      assert(fin.af == c->bra_amax);
+      assert(fin.ai == c->ket_amax);
+      assert(fin.a0 == c->self->tensor_alphamax(c->self->surviving_omega_idx[b]));
       std::vector<double> rmes_out(fin.data.size());
       if (phase == -1)
         for (size_t i = 0; i < fin.data.size(); ++i) rmes_out[i] = -fin.data[i];
       else
         std::memcpy(rmes_out.data(), fin.data.data(),
                     fin.data.size() * sizeof(double));
-      out[b] = sam::RME(std::move(rmes_out), fin.af, fin.ai, fin.a0,
-                        fin.rho, fin.eta);
-    }
+      (*c->out)[b] = sam::RME(std::move(rmes_out), fin.af, fin.ai, fin.a0,
+                              fin.rho, fin.eta);
+    };
+
+    compute_RMEs_stream(bra, ket, labels, RMEdb, all.data(), n_br,
+                        emit, &cctx, single_cache);
   }
 } // namespace U3xU4

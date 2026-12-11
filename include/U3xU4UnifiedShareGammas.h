@@ -112,6 +112,13 @@ namespace U3xU4
     }
   };
 
+  // Selected surviving branch for streaming RME evaluation (post W pre-filter).
+  struct ActiveBranch
+  {
+    uint32_t surviving_pos; // index into surviving_omega_idx / branch_rho_acbd
+    uint32_t w_id;          // caller payload (e.g., WBlockCache entry index)
+  };
+
   struct UnifiedShareGammas
   {
     const SingleShellTensors* gammas_ptr = nullptr;
@@ -121,6 +128,7 @@ namespace U3xU4
     size_t first_active = 0;
     size_t first_dep_i = 0;
     size_t dep_stride = 0; // (n_shells - 1) - first_dep_i
+    bool branches_sorted = false;
 
     // gamma_idx[s] >= 0 -> active shell orig_gammas()[gamma_idx[s]]
     // gamma_idx[s] == -1 -> spectator (identity) shell
@@ -130,6 +138,8 @@ namespace U3xU4
 
     // Surviving indices into tensor->Omegas_LLSSTTstrengths().
     std::vector<uint32_t> surviving_omega_idx;
+    // Reusable scratch for W-filtered active branches during streaming assembly.
+    std::vector<ActiveBranch> active_branches;
 
     // Precomputed u3::Rho(k_omega[i], oOmega[i], b_omega[i]) and
     // u4::Eta(k_omega[i], oOmega[i], b_omega[i]) for Omega-dependent steps
@@ -235,15 +245,35 @@ namespace U3xU4
     // Set prevalidated = true when the caller already verified particle
     // conservation, spectator-shell equality, and single-shell Rho/Eta > 0
     // during prep (MatrixElements_*); skips redundant Pass 1/2 checks.
+    // If branch_perm is provided (pre-sorted lexicographically by Omega),
+    // branches are visited in that order so surviving_omega_idx is already
+    // sorted for prefix sharing in compute_RMEs_stream().
     bool unify(const MultiShellTensor_ShareGammas_phys& T,
                const ManyNucleonBasis::Irrep& bra,
                const ManyNucleonBasis::Irrep& ket,
-               bool prevalidated = false);
+               bool prevalidated = false,
+               const uint32_t* branch_perm = nullptr);
 
     bool unify(const MultiShellTensor_phys& T,
                const ManyNucleonBasis::Irrep& bra,
                const ManyNucleonBasis::Irrep& ket,
-               bool prevalidated = false);
+               bool prevalidated = false,
+               const uint32_t* branch_perm = nullptr);
+
+    using BranchCallback = void (*)(void* ctx, size_t active_idx,
+                                    const RmeStepBuf& fin, int8_t phase);
+
+    // Stream RMEs for the selected subset `active[0 .. n_active)` directly to
+    // `on_branch` without allocating sam::RME or copying fin.data.
+    void compute_RMEs_stream(const ManyNucleonBasis::Irrep& bra,
+                             const ManyNucleonBasis::Irrep& ket,
+                             const U3xU4::Table_gelfand& labels,
+                             U3xU4::RME_db& RMEdb,
+                             const ActiveBranch* active,
+                             size_t n_active,
+                             BranchCallback on_branch,
+                             void* ctx,
+                             SingleRmeThreadCache* single_cache = nullptr) const;
 
     // Compute RMEs for all surviving branches into `out` (1-to-1 with
     // surviving_omega_idx). If `single_cache` is provided, non-trivial
