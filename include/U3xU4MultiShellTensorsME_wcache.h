@@ -258,7 +258,8 @@ namespace U3xU4
             const size_t t4_stride_kz = bra_zmax * etamax;
             const size_t t4_stride_ak = ket_zmax * t4_stride_kz;
             const size_t ak_max = tensor_amax * static_cast<size_t>(kmax);
-            t4_buf.resize(ak_max * t4_stride_ak);
+            const size_t t4_need = ak_max * t4_stride_ak;
+            if (t4_buf.size() < t4_need) t4_buf.resize(t4_need);
 
             for (size_t tensor_a = 0; tensor_a < tensor_amax; ++tensor_a)
             {
@@ -451,7 +452,7 @@ namespace U3xU4
       }
 
       // Multi-multiplicity path (M > 1): Delta[M x N] = R[M x K] * W[N x K]^T.
-      delta_buf.resize(M * N);
+      if (delta_buf.size() < M * N) delta_buf.resize(M * N);
       if (M * K * N >= 128 && N >= 2 && K >= 2)
       {
         using RowMatXd =

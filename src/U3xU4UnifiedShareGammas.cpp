@@ -395,8 +395,16 @@ namespace U3xU4
           sb.a0 = 1;
           sb.rho = 1;
           sb.eta = 1;
-          sb.data.assign(amax * amax, 0.0);
-          for (size_t a = 0; a < amax; ++a) sb.data[a * amax + a] = 1.0;
+          double* d = rme_detail::ensure_buf(sb.data, amax * amax);
+          if (amax == 1)
+          {
+            d[0] = 1.0;
+          }
+          else
+          {
+            std::memset(d, 0, amax * amax * sizeof(double));
+            for (size_t a = 0; a < amax; ++a) d[a * amax + a] = 1.0;
+          }
           single_ptrs[k] = &sb;
         }
         else
@@ -490,8 +498,16 @@ namespace U3xU4
       p.a0 = 1;
       p.rho = 1;
       p.eta = 1;
-      p.data.assign(P * P, 0.0);
-      for (size_t a = 0; a < P; ++a) p.data[a * P + a] = 1.0;
+      double* d = rme_detail::ensure_buf(p.data, P * P);
+      if (P == 1)
+      {
+        d[0] = 1.0;
+      }
+      else
+      {
+        std::memset(d, 0, P * P * sizeof(double));
+        for (size_t a = 0; a < P; ++a) d[a * P + a] = 1.0;
+      }
     }
 
     // When unify() did not receive a pre-sorted branch_perm, sort active

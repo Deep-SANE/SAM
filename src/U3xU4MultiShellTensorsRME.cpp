@@ -614,12 +614,12 @@ namespace U3xU4
       assert(fin.ai == alphamax(ket.gamma, ket.omega));
       assert(fin.a0 == alphamax(Gammas_, Omegas_));
 
-      std::vector<double> rmes_out(fin.data.size());
+      const size_t n_fin = fin.len();
+      std::vector<double> rmes_out(n_fin);
       if (phase == -1)
-        for (size_t i = 0; i < fin.data.size(); ++i) rmes_out[i] = -fin.data[i];
+        for (size_t i = 0; i < n_fin; ++i) rmes_out[i] = -fin.data[i];
       else
-        std::memcpy(rmes_out.data(), fin.data.data(),
-                    fin.data.size() * sizeof(double));
+        std::memcpy(rmes_out.data(), fin.data.data(), n_fin * sizeof(double));
       RMEs.emplace_back(std::move(rmes_out), fin.af, fin.ai, fin.a0,
                         fin.rho, fin.eta);
     }

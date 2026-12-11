@@ -105,7 +105,62 @@ namespace U3xU4::rme_detail
     std::vector<double> u3_p, u4_p, lp, t1, t1p, t2, ap, bp, c;
   };
 
-  // Shared 2-step Tucker contraction for Path 3 (one-sided multiplicity):
+  // Monotonically grow a reusable scratch buffer without zero-filling on
+  // subsequent shrink/re-grow cycles (callers overwrite [0, n)).
+  inline double* ensure_buf(std::vector<double>& v, size_t n)
+  {
+    if (v.size() < n) v.resize(n);
+    return v.data();
+  }
+
+  // Single-axis contraction for Path 3 when only one of (rho, eta) has
+  // multiplicity > 1:
+  //   C[mS, pre_max, post_max] = sum_k S[mS, k] * U[pre_max, k, post_max]
+  // Direct contiguous FMA for small problems (zero packing/transpose); packs
+  // U and dispatches to Eigen GEMM above the flop threshold.
+  inline double* contract_one_axis(
+      const double* S_ptr, size_t mS, size_t kS,
+      const double* U, size_t pre_max, size_t post_max, size_t nU,
+      RmeContractWorkspace& ws)
+  {
+    double* C = ensure_buf(ws.c, mS * nU);
+    if (mS * kS * nU >= 128 && mS >= 2 && nU >= 2)
+    {
+      double* u_p = ensure_buf(ws.u3_p, kS * nU);
+      for (size_t p = 0; p < pre_max; ++p)
+      {
+        const double* src_p = U + p * (kS * post_max);
+        for (size_t k = 0; k < kS; ++k)
+          std::memcpy(u_p + k * nU + p * post_max,
+                      src_p + k * post_max,
+                      post_max * sizeof(double));
+      }
+      matmul_rm(S_ptr, u_p, C, mS, kS, nU);
+      return C;
+    }
+
+    for (size_t im = 0; im < mS; ++im)
+    {
+      const double* sm = S_ptr + im * kS;
+      double* cm = C + im * nU;
+      for (size_t p = 0; p < pre_max; ++p)
+      {
+        const double* up = U + p * (kS * post_max);
+        double* cp = cm + p * post_max;
+        const double s0 = sm[0];
+        for (size_t q = 0; q < post_max; ++q) cp[q] = s0 * up[q];
+        for (size_t k = 1; k < kS; ++k)
+        {
+          const double sk = sm[k];
+          const double* upk = up + k * post_max;
+          for (size_t q = 0; q < post_max; ++q) cp[q] += sk * upk[q];
+        }
+      }
+    }
+    return C;
+  }
+
+  // Shared 2-step Tucker contraction for Path 3 when both rho > 1 and eta > 1:
   // contracts S[mS, rS, eS] with U4[e_pre, eS, eACBD] and U3[r_pre, rS, rACBD]
   // into ws.c[mS, nU4, nU3].
   inline void tucker_contract_one_side(
@@ -114,49 +169,49 @@ namespace U3xU4::rme_detail
       const double* U4, size_t e_pre_max, size_t etaACBDmax, size_t nU4,
       RmeContractWorkspace& ws)
   {
-    ws.u4_p.resize(eS_max * nU4);
+    double* u4_p = ensure_buf(ws.u4_p, eS_max * nU4);
     for (size_t ep = 0; ep < e_pre_max; ++ep)
     {
       const double* src_ep = U4 + ep * (eS_max * etaACBDmax);
       for (size_t eS = 0; eS < eS_max; ++eS)
-        std::memcpy(ws.u4_p.data() + eS * nU4 + ep * etaACBDmax,
+        std::memcpy(u4_p + eS * nU4 + ep * etaACBDmax,
                     src_ep + eS * etaACBDmax,
                     etaACBDmax * sizeof(double));
     }
 
     // T1[(mS * rS), nU4] = S[(mS * rS), eS] * u4_p[eS, nU4]
-    ws.t1.resize(mS * rS_max * nU4);
-    matmul_rm(S_ptr, ws.u4_p.data(), ws.t1.data(), mS * rS_max, eS_max, nU4);
+    double* t1 = ensure_buf(ws.t1, mS * rS_max * nU4);
+    matmul_rm(S_ptr, u4_p, t1, mS * rS_max, eS_max, nU4);
 
     // Permute T1[mS, rS, nU4] -> T1p[(mS * nU4), rS]
-    const double* t1p_ptr = ws.t1.data();
+    const double* t1p_ptr = t1;
     if (rS_max > 1 && nU4 > 1)
     {
-      ws.t1p.resize(mS * nU4 * rS_max);
+      double* t1p = ensure_buf(ws.t1p, mS * nU4 * rS_max);
       for (size_t im = 0; im < mS; ++im)
         for (size_t rS = 0; rS < rS_max; ++rS)
         {
-          const double* src = ws.t1.data() + (im * rS_max + rS) * nU4;
-          double* d_base = ws.t1p.data() + im * (nU4 * rS_max) + rS;
+          const double* src = t1 + (im * rS_max + rS) * nU4;
+          double* d_base = t1p + im * (nU4 * rS_max) + rS;
           for (size_t ie = 0; ie < nU4; ++ie)
             d_base[ie * rS_max] = src[ie];
         }
-      t1p_ptr = ws.t1p.data();
+      t1p_ptr = t1p;
     }
 
-    ws.u3_p.resize(rS_max * nU3);
+    double* u3_p = ensure_buf(ws.u3_p, rS_max * nU3);
     for (size_t rp = 0; rp < r_pre_max; ++rp)
     {
       const double* src_rp = U3 + rp * (rS_max * rhoACBDmax);
       for (size_t rS = 0; rS < rS_max; ++rS)
-        std::memcpy(ws.u3_p.data() + rS * nU3 + rp * rhoACBDmax,
+        std::memcpy(u3_p + rS * nU3 + rp * rhoACBDmax,
                     src_rp + rS * rhoACBDmax,
                     rhoACBDmax * sizeof(double));
     }
 
     // C[(mS * nU4), nU3] = T1p[(mS * nU4), rS] * u3_p[rS, nU3]
-    ws.c.resize(mS * nU4 * nU3);
-    matmul_rm(t1p_ptr, ws.u3_p.data(), ws.c.data(), mS * nU4, rS_max, nU3);
+    double* c_buf = ensure_buf(ws.c, mS * nU4 * nU3);
+    matmul_rm(t1p_ptr, u3_p, c_buf, mS * nU4, rS_max, nU3);
   }
 
   inline void contract_rme_step(
@@ -182,11 +237,10 @@ namespace U3xU4::rme_detail
     out.a0 = a0_out;
     out.rho = rhoACBDmax;
     out.eta = etaACBDmax;
-    out.data.resize(n);
+    double* dst = ensure_buf(out.data, n);
 
     const double* L_ptr = L.data.data();
     const double* R_ptr = R.data.data();
-    double* dst = out.data.data();
 
     // Path 1: pure scalar 1x1x1x1 step.
     if (n == 1 && rhoABmax == 1 && rhoCDmax == 1 &&
@@ -248,6 +302,110 @@ namespace U3xU4::rme_detail
     // Path 3a: one-sided multiplicity on L (rhoCD == 1 && etaCD == 1).
     if (rhoCDmax == 1 && etaCDmax == 1)
     {
+      // Pure SU(3) multiplicity on L (etaAB == 1): contract L with U3 only,
+      // leaving U4 as an outer-product factor (no u4_p copy / transpose).
+      if (etaABmax == 1)
+      {
+        if (n == 1 && mL == 1 && mR == 1)
+        {
+          double s = 0.0;
+          for (size_t k = 0; k < rhoABmax; ++k) s += L_ptr[k] * U3[k];
+          dst[0] = s * R_ptr[0] * U4[0];
+          return;
+        }
+        const double* C3 = contract_one_axis(
+            L_ptr, mL, rhoABmax, U3, r_pre_max, rhoACBDmax, nU3, ws);
+        for (size_t aLf = 0; aLf < aLf_max; ++aLf)
+          for (size_t aRf = 0; aRf < aRf_max; ++aRf)
+            for (size_t rABCD = 0; rABCD < rhoABCDmax; ++rABCD)
+              for (size_t eABCD = 0; eABCD < etaABCDmax; ++eABCD)
+                for (size_t aLi = 0; aLi < aLi_max; ++aLi)
+                  for (size_t aRi = 0; aRi < aRi_max; ++aRi)
+                    for (size_t rAC = 0; rAC < rhoACmax; ++rAC)
+                      for (size_t eAC = 0; eAC < etaACmax; ++eAC)
+                        for (size_t aL0 = 0; aL0 < aL0_max; ++aL0)
+                        {
+                          const double* c3_il =
+                              C3 + ((aLf * aLi_max + aLi) * aL0_max + aL0) * nU3;
+                          for (size_t aR0 = 0; aR0 < aR0_max; ++aR0)
+                          {
+                            const double vR =
+                                R_ptr[(aRf * aRi_max + aRi) * aR0_max + aR0];
+                            for (size_t rBD = 0; rBD < rhoBDmax; ++rBD)
+                            {
+                              const double* c3_row = c3_il +
+                                  ((rAC * rhoBDmax + rBD) * rhoABCDmax + rABCD) *
+                                      rhoACBDmax;
+                              for (size_t eBD = 0; eBD < etaBDmax; ++eBD)
+                              {
+                                const double* u4_row = U4 +
+                                    ((eAC * etaBDmax + eBD) * etaABCDmax + eABCD) *
+                                        etaACBDmax;
+                                for (size_t rACBD = 0; rACBD < rhoACBDmax; ++rACBD)
+                                {
+                                  const double v3 = vR * c3_row[rACBD];
+                                  for (size_t eACBD = 0; eACBD < etaACBDmax; ++eACBD)
+                                    *dst++ = v3 * u4_row[eACBD];
+                                }
+                              }
+                            }
+                          }
+                        }
+        return;
+      }
+
+      // Pure SU(4) multiplicity on L (rhoAB == 1): contract L with U4 only.
+      if (rhoABmax == 1)
+      {
+        if (n == 1 && mL == 1 && mR == 1)
+        {
+          double s = 0.0;
+          for (size_t k = 0; k < etaABmax; ++k) s += L_ptr[k] * U4[k];
+          dst[0] = s * R_ptr[0] * U3[0];
+          return;
+        }
+        const double* C4 = contract_one_axis(
+            L_ptr, mL, etaABmax, U4, e_pre_max, etaACBDmax, nU4, ws);
+        for (size_t aLf = 0; aLf < aLf_max; ++aLf)
+          for (size_t aRf = 0; aRf < aRf_max; ++aRf)
+            for (size_t rABCD = 0; rABCD < rhoABCDmax; ++rABCD)
+              for (size_t eABCD = 0; eABCD < etaABCDmax; ++eABCD)
+                for (size_t aLi = 0; aLi < aLi_max; ++aLi)
+                  for (size_t aRi = 0; aRi < aRi_max; ++aRi)
+                    for (size_t rAC = 0; rAC < rhoACmax; ++rAC)
+                      for (size_t eAC = 0; eAC < etaACmax; ++eAC)
+                        for (size_t aL0 = 0; aL0 < aL0_max; ++aL0)
+                        {
+                          const double* c4_il =
+                              C4 + ((aLf * aLi_max + aLi) * aL0_max + aL0) * nU4;
+                          for (size_t aR0 = 0; aR0 < aR0_max; ++aR0)
+                          {
+                            const double vR =
+                                R_ptr[(aRf * aRi_max + aRi) * aR0_max + aR0];
+                            for (size_t rBD = 0; rBD < rhoBDmax; ++rBD)
+                            {
+                              const double* u3_row = U3 +
+                                  ((rAC * rhoBDmax + rBD) * rhoABCDmax + rABCD) *
+                                      rhoACBDmax;
+                              for (size_t eBD = 0; eBD < etaBDmax; ++eBD)
+                              {
+                                const double* c4_row = c4_il +
+                                    ((eAC * etaBDmax + eBD) * etaABCDmax + eABCD) *
+                                        etaACBDmax;
+                                for (size_t rACBD = 0; rACBD < rhoACBDmax; ++rACBD)
+                                {
+                                  const double v3 = vR * u3_row[rACBD];
+                                  for (size_t eACBD = 0; eACBD < etaACBDmax; ++eACBD)
+                                    *dst++ = v3 * c4_row[eACBD];
+                                }
+                              }
+                            }
+                          }
+                        }
+        return;
+      }
+
+      // Both rhoAB > 1 and etaAB > 1: full 2-step Tucker contraction.
       tucker_contract_one_side(L_ptr, mL, rhoABmax, etaABmax,
                                U3, r_pre_max, rhoACBDmax, nU3,
                                U4, e_pre_max, etaACBDmax, nU4, ws);
@@ -292,6 +450,109 @@ namespace U3xU4::rme_detail
     // Path 3b: one-sided multiplicity on R (rhoAB == 1 && etaAB == 1).
     if (rhoABmax == 1 && etaABmax == 1)
     {
+      // Pure SU(3) multiplicity on R (etaCD == 1): contract R with U3 only.
+      if (etaCDmax == 1)
+      {
+        if (n == 1 && mL == 1 && mR == 1)
+        {
+          double s = 0.0;
+          for (size_t k = 0; k < rhoCDmax; ++k) s += R_ptr[k] * U3[k];
+          dst[0] = s * L_ptr[0] * U4[0];
+          return;
+        }
+        const double* C3 = contract_one_axis(
+            R_ptr, mR, rhoCDmax, U3, r_pre_max, rhoACBDmax, nU3, ws);
+        for (size_t aLf = 0; aLf < aLf_max; ++aLf)
+          for (size_t aRf = 0; aRf < aRf_max; ++aRf)
+            for (size_t rABCD = 0; rABCD < rhoABCDmax; ++rABCD)
+              for (size_t eABCD = 0; eABCD < etaABCDmax; ++eABCD)
+                for (size_t aLi = 0; aLi < aLi_max; ++aLi)
+                  for (size_t aRi = 0; aRi < aRi_max; ++aRi)
+                    for (size_t rAC = 0; rAC < rhoACmax; ++rAC)
+                      for (size_t eAC = 0; eAC < etaACmax; ++eAC)
+                        for (size_t aL0 = 0; aL0 < aL0_max; ++aL0)
+                        {
+                          const double vL =
+                              L_ptr[(aLf * aLi_max + aLi) * aL0_max + aL0];
+                          for (size_t aR0 = 0; aR0 < aR0_max; ++aR0)
+                          {
+                            const double* c3_ir =
+                                C3 + ((aRf * aRi_max + aRi) * aR0_max + aR0) * nU3;
+                            for (size_t rBD = 0; rBD < rhoBDmax; ++rBD)
+                            {
+                              const double* c3_row = c3_ir +
+                                  ((rAC * rhoBDmax + rBD) * rhoABCDmax + rABCD) *
+                                      rhoACBDmax;
+                              for (size_t eBD = 0; eBD < etaBDmax; ++eBD)
+                              {
+                                const double* u4_row = U4 +
+                                    ((eAC * etaBDmax + eBD) * etaABCDmax + eABCD) *
+                                        etaACBDmax;
+                                for (size_t rACBD = 0; rACBD < rhoACBDmax; ++rACBD)
+                                {
+                                  const double v3 = vL * c3_row[rACBD];
+                                  for (size_t eACBD = 0; eACBD < etaACBDmax; ++eACBD)
+                                    *dst++ = v3 * u4_row[eACBD];
+                                }
+                              }
+                            }
+                          }
+                        }
+        return;
+      }
+
+      // Pure SU(4) multiplicity on R (rhoCD == 1): contract R with U4 only.
+      if (rhoCDmax == 1)
+      {
+        if (n == 1 && mL == 1 && mR == 1)
+        {
+          double s = 0.0;
+          for (size_t k = 0; k < etaCDmax; ++k) s += R_ptr[k] * U4[k];
+          dst[0] = s * L_ptr[0] * U3[0];
+          return;
+        }
+        const double* C4 = contract_one_axis(
+            R_ptr, mR, etaCDmax, U4, e_pre_max, etaACBDmax, nU4, ws);
+        for (size_t aLf = 0; aLf < aLf_max; ++aLf)
+          for (size_t aRf = 0; aRf < aRf_max; ++aRf)
+            for (size_t rABCD = 0; rABCD < rhoABCDmax; ++rABCD)
+              for (size_t eABCD = 0; eABCD < etaABCDmax; ++eABCD)
+                for (size_t aLi = 0; aLi < aLi_max; ++aLi)
+                  for (size_t aRi = 0; aRi < aRi_max; ++aRi)
+                    for (size_t rAC = 0; rAC < rhoACmax; ++rAC)
+                      for (size_t eAC = 0; eAC < etaACmax; ++eAC)
+                        for (size_t aL0 = 0; aL0 < aL0_max; ++aL0)
+                        {
+                          const double vL =
+                              L_ptr[(aLf * aLi_max + aLi) * aL0_max + aL0];
+                          for (size_t aR0 = 0; aR0 < aR0_max; ++aR0)
+                          {
+                            const double* c4_ir =
+                                C4 + ((aRf * aRi_max + aRi) * aR0_max + aR0) * nU4;
+                            for (size_t rBD = 0; rBD < rhoBDmax; ++rBD)
+                            {
+                              const double* u3_row = U3 +
+                                  ((rAC * rhoBDmax + rBD) * rhoABCDmax + rABCD) *
+                                      rhoACBDmax;
+                              for (size_t eBD = 0; eBD < etaBDmax; ++eBD)
+                              {
+                                const double* c4_row = c4_ir +
+                                    ((eAC * etaBDmax + eBD) * etaABCDmax + eABCD) *
+                                        etaACBDmax;
+                                for (size_t rACBD = 0; rACBD < rhoACBDmax; ++rACBD)
+                                {
+                                  const double v3 = vL * u3_row[rACBD];
+                                  for (size_t eACBD = 0; eACBD < etaACBDmax; ++eACBD)
+                                    *dst++ = v3 * c4_row[eACBD];
+                                }
+                              }
+                            }
+                          }
+                        }
+        return;
+      }
+
+      // Both rhoCD > 1 and etaCD > 1: full 2-step Tucker contraction.
       tucker_contract_one_side(R_ptr, mR, rhoCDmax, etaCDmax,
                                U3, r_pre_max, rhoACBDmax, nU3,
                                U4, e_pre_max, etaACBDmax, nU4, ws);
@@ -334,13 +595,13 @@ namespace U3xU4::rme_detail
     }
 
     // Path 4: general 4-cycle contraction (3-GEMM factorization).
-    ws.u3_p.resize(rhoABmax * nU3 * rhoCDmax);
+    double* u3_p = ensure_buf(ws.u3_p, rhoABmax * nU3 * rhoCDmax);
     for (size_t rp = 0; rp < r_pre_max; ++rp)
     {
       const double* src_rp = U3 + rp * (rhoABmax * rhoCDmax * rhoACBDmax);
       for (size_t rAB = 0; rAB < rhoABmax; ++rAB)
       {
-        double* dst_ab = ws.u3_p.data() + rAB * (nU3 * rhoCDmax) +
+        double* dst_ab = u3_p + rAB * (nU3 * rhoCDmax) +
                          (rp * rhoACBDmax) * rhoCDmax;
         for (size_t rCD = 0; rCD < rhoCDmax; ++rCD)
         {
@@ -354,44 +615,43 @@ namespace U3xU4::rme_detail
     const double* lp_ptr = L_ptr;
     if (rhoABmax > 1 && etaABmax > 1)
     {
-      ws.lp.resize(mL * etaABmax * rhoABmax);
+      double* lp = ensure_buf(ws.lp, mL * etaABmax * rhoABmax);
       for (size_t il = 0; il < mL; ++il)
         for (size_t rAB = 0; rAB < rhoABmax; ++rAB)
         {
           const double* s = L_ptr + (il * rhoABmax + rAB) * etaABmax;
-          double* d = ws.lp.data() + il * (etaABmax * rhoABmax) + rAB;
+          double* d = lp + il * (etaABmax * rhoABmax) + rAB;
           for (size_t eAB = 0; eAB < etaABmax; ++eAB)
             d[eAB * rhoABmax] = s[eAB];
         }
-      lp_ptr = ws.lp.data();
+      lp_ptr = lp;
     }
 
     // GEMM 1: A[(mL * etaAB), (nU3 * rhoCD)] = L_p * U3_p
     const size_t nU3_rCD = nU3 * rhoCDmax;
-    ws.t1.resize(mL * etaABmax * nU3_rCD);
-    matmul_rm(lp_ptr, ws.u3_p.data(), ws.t1.data(),
-              mL * etaABmax, rhoABmax, nU3_rCD);
+    double* t1 = ensure_buf(ws.t1, mL * etaABmax * nU3_rCD);
+    matmul_rm(lp_ptr, u3_p, t1, mL * etaABmax, rhoABmax, nU3_rCD);
 
     const size_t K = etaABmax * rhoCDmax;
-    const double* ap_ptr = ws.t1.data();
+    const double* ap_ptr = t1;
     if (etaABmax > 1 && nU3 > 1)
     {
-      ws.ap.resize(mL * nU3 * K);
+      double* ap = ensure_buf(ws.ap, mL * nU3 * K);
       for (size_t il = 0; il < mL; ++il)
         for (size_t eAB = 0; eAB < etaABmax; ++eAB)
         {
-          const double* s_base = ws.t1.data() + (il * etaABmax + eAB) * nU3_rCD;
+          const double* s_base = t1 + (il * etaABmax + eAB) * nU3_rCD;
           for (size_t ir3 = 0; ir3 < nU3; ++ir3)
-            std::memcpy(ws.ap.data() + (il * nU3 + ir3) * K + eAB * rhoCDmax,
+            std::memcpy(ap + (il * nU3 + ir3) * K + eAB * rhoCDmax,
                         s_base + ir3 * rhoCDmax,
                         rhoCDmax * sizeof(double));
         }
-      ap_ptr = ws.ap.data();
+      ap_ptr = ap;
     }
 
     // GEMM 2 (zero-copy on R_ptr): B[(mR * rhoCD), (nU4 * etaAB)] = R * U4_p
     const size_t nU4_eAB = nU4 * etaABmax;
-    ws.u4_p.resize(etaCDmax * nU4_eAB);
+    double* u4_p = ensure_buf(ws.u4_p, etaCDmax * nU4_eAB);
     for (size_t ep = 0; ep < e_pre_max; ++ep)
     {
       const double* src_ep = U4 + ep * (etaABmax * etaCDmax * etaACBDmax);
@@ -399,26 +659,25 @@ namespace U3xU4::rme_detail
         for (size_t eCD = 0; eCD < etaCDmax; ++eCD)
         {
           const double* s = src_ep + (eAB * etaCDmax + eCD) * etaACBDmax;
-          double* d = ws.u4_p.data() + eCD * nU4_eAB +
+          double* d = u4_p + eCD * nU4_eAB +
                       (ep * etaACBDmax) * etaABmax + eAB;
           for (size_t eACBD = 0; eACBD < etaACBDmax; ++eACBD)
             d[eACBD * etaABmax] = s[eACBD];
         }
     }
 
-    ws.t2.resize(mR * rhoCDmax * nU4_eAB);
-    matmul_rm(R_ptr, ws.u4_p.data(), ws.t2.data(),
-              mR * rhoCDmax, etaCDmax, nU4_eAB);
+    double* t2 = ensure_buf(ws.t2, mR * rhoCDmax * nU4_eAB);
+    matmul_rm(R_ptr, u4_p, t2, mR * rhoCDmax, etaCDmax, nU4_eAB);
 
-    ws.bp.resize(mR * nU4 * K);
+    double* bp = ensure_buf(ws.bp, mR * nU4 * K);
     for (size_t ir = 0; ir < mR; ++ir)
       for (size_t rCD = 0; rCD < rhoCDmax; ++rCD)
       {
-        const double* s_base = ws.t2.data() + (ir * rhoCDmax + rCD) * nU4_eAB;
+        const double* s_base = t2 + (ir * rhoCDmax + rCD) * nU4_eAB;
         for (size_t ie4 = 0; ie4 < nU4; ++ie4)
         {
           const double* s = s_base + ie4 * etaABmax;
-          double* d = ws.bp.data() + (ir * nU4 + ie4) * K + rCD;
+          double* d = bp + (ir * nU4 + ie4) * K + rCD;
           for (size_t eAB = 0; eAB < etaABmax; ++eAB)
             d[eAB * rhoCDmax] = s[eAB];
         }
@@ -427,8 +686,8 @@ namespace U3xU4::rme_detail
     // GEMM 3: C[(mL * nU3), (mR * nU4)] = A_p * B_p^T
     const size_t rows = mL * nU3;
     const size_t cols = mR * nU4;
-    ws.c.resize(rows * cols);
-    matmul_rm_bt(ap_ptr, ws.bp.data(), ws.c.data(), rows, K, cols);
+    double* c_buf = ensure_buf(ws.c, rows * cols);
+    matmul_rm_bt(ap_ptr, bp, c_buf, rows, K, cols);
 
     for (size_t aLf = 0; aLf < aLf_max; ++aLf)
       for (size_t aRf = 0; aRf < aRf_max; ++aRf)
@@ -460,7 +719,7 @@ namespace U3xU4::rme_detail
                             for (size_t rACBD = 0; rACBD < rhoACBDmax; ++rACBD)
                             {
                               const double* c_row =
-                                  ws.c.data() + (r_base + rACBD) * cols + e_base;
+                                  c_buf + (r_base + rACBD) * cols + e_base;
                               for (size_t eACBD = 0; eACBD < etaACBDmax; ++eACBD)
                                 *dst++ = c_row[eACBD];
                             }
