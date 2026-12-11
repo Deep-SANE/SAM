@@ -1,7 +1,7 @@
 #pragma once
 
 // Block-local pre-contracted subgroup weight cache and GEMM matrix-element
-// accumulator for MatrixElements_CSR.
+// accumulator shared by all square and rectangular MatrixElements_* builders.
 //
 // Within a fixed terminal-irrep block (bra_irr, ket_irr) and fixed subgroup
 // decompositions (bra_labels, ket_labels), the subgroup-contracted weight
@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 #include <Eigen/Dense>
@@ -37,6 +38,7 @@
 
 #include <RME.h>
 #include <U3xU4MultiShellTensorsME_helpers.h>
+#include <U3xU4UnifiedShareGammas.h>
 
 namespace U3xU4
 {
@@ -138,7 +140,11 @@ namespace U3xU4
 
       for (const auto& [kmax, LL, zmax, SS, TT, strengths] : LLSSTTstrengths)
       {
-        const double* s_ptr = strengths->data();
+        const double* s_ptr = nullptr;
+        if constexpr (requires { strengths->data(); })
+          s_ptr = strengths->data();
+        else
+          s_ptr = strengths.data();
         for (const auto& bra_label : bra_labels)
         {
           const size_t bra_kmax = static_cast<size_t>(bra_label[0]);
@@ -415,5 +421,87 @@ namespace U3xU4
       ids[id] = it->second;
     }
     return ids;
+  }
+
+  // Accumulate all connected tensors for one (bra, ket) irrep pair into the
+  // flat row-major block MEs[(bra_amax * bra_dim) x (ket_amax * ket_dim)]
+  // using zero-copy UnifiedShareGammas, per-thread SingleRmeThreadCache, and
+  // block-local WBlockCache (direct dot product for M = 1, Eigen GEMM for
+  // M > 1). Supports both MultiShellTensor_ShareGammas_phys and
+  // MultiShellTensor_phys for both square symmetric and rectangular matrices.
+  template <typename TensorType, class LabelsVec,
+            class CGCs, class Racah9, class U3DB, class U4DB>
+  inline void accumulate_pair_tensors(
+      const std::vector<TensorType>& tensors,
+      const std::vector<size_t>& tensors2,
+      const ManyNucleonBasis::Irrep& ubra,
+      const ManyNucleonBasis::Irrep& uket,
+      const U3xU4::irrep& bra_irr,
+      const U3xU4::irrep& ket_irr,
+      uint32_t bra_lbl_id, uint32_t ket_lbl_id,
+      const LabelsVec& bra_labels, size_t bra_amax, size_t bra_dim,
+      const LabelsVec& ket_labels, size_t ket_amax, size_t ket_dim,
+      double cgcJ,
+      int ket_JJ, int JJ_opt, int bra_JJ,
+      int ket_MMT, int MMT_opt, int bra_MMT,
+      const U3xU4::Table_gelfand& gelfand_labels,
+      U3xU4::RME_db& RMEdb,
+      CGCs& cgcs, Racah9& racah9,
+      U3DB& wigU3SO3db, U4DB& wigU4SU2SU2db,
+      U3xU4::UnifiedShareGammas& uT_view,
+      U3xU4::SingleRmeThreadCache& single_rme_cache,
+      U3xU4::WBlockCache& w_cache,
+      std::vector<sam::RME>& RMEs_buf,
+      double* MEs)
+  {
+    for (const auto& tensor_id : tensors2)
+    {
+      const auto& tensor = tensors[tensor_id];
+
+      ASM_TIC(_t_unify);
+      const bool ok = uT_view.unify(tensor, ubra, uket);
+      ASM_TOC(unify, _t_unify);
+      if (!ok) continue;
+
+      ASM_TIC(_t_rme);
+      uT_view.compute_RMEs(ubra, uket, gelfand_labels, RMEdb,
+                           RMEs_buf, &single_rme_cache);
+      ASM_TOC(rme, _t_rme);
+      assert(RMEs_buf.size() == uT_view.n_branches());
+
+#ifdef TIME_ASSEMBLY
+      AsmScope _sw(g_asm_prof[ASM_TID].work);
+#endif
+      for (size_t rme_id = 0; rme_id < RMEs_buf.size(); ++rme_id)
+      {
+        const uint32_t orig_idx = uT_view.surviving_omega_idx[rme_id];
+        const auto& rmes = RMEs_buf[rme_id];
+        const auto& irr = uT_view.terminal_irrep(orig_idx);
+        const size_t tensor_amax = uT_view.tensor_alphamax(orig_idx);
+        const auto rhomax = rmes.rhomax(), etamax = rmes.etamax();
+
+        const auto& LLSSTTstrengths = [&]() -> const auto&
+        {
+          if constexpr (std::is_same_v<TensorType,
+                                       MultiShellTensor_ShareGammas_phys>)
+            return tensor.Omegas_LLSSTTstrengths()[orig_idx].second;
+          else
+            return tensor.LLSSTTstrengths();
+        }();
+
+        const auto& W = w_cache.get_or_build(
+            static_cast<uint32_t>(tensor_id), orig_idx,
+            bra_lbl_id, ket_lbl_id,
+            bra_irr, ket_irr, irr,
+            bra_labels, bra_dim, ket_labels, ket_dim,
+            tensor_amax, rhomax, etamax, LLSSTTstrengths,
+            cgcJ, ket_JJ, JJ_opt, bra_JJ,
+            ket_MMT, MMT_opt, bra_MMT,
+            cgcs, racah9, wigU3SO3db, wigU4SU2SU2db);
+
+        w_cache.accumulate(rmes, W, bra_amax, bra_dim,
+                           ket_amax, ket_dim, MEs);
+      }
+    }
   }
 } // namespace U3xU4

@@ -1,7 +1,8 @@
 #pragma once
 
 // Shared machinery for the MatrixElements_* builders (split across
-// U3xU4MultiShellTensorsME.cpp [CSR] and ..._ME_Eigen.cpp [Eigen]):
+// U3xU4MultiShellTensorsME_Square.cpp, ..._ME_Rectangular.cpp [CSR], and
+// U3xU4MultiShellTensorsME_Eigen_Square.cpp, ..._ME_Eigen_Rectangular.cpp):
 // memory diagnostics, the block-local coupling-coefficient caches, the
 // terminal-irrep reordering, and the assembly-timing macros.
 

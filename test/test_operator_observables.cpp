@@ -518,6 +518,71 @@ int main(int argc, char* argv[])
     }
   });
 
+  suite.run("MatrixElements CSR vs Eigen and MultiShell_phys parity "
+            "(square, rectangular, and forbidden transitions)", [&]
+  {
+    auto eigen_entries = [](const Eigen::SparseMatrix<double>& m)
+    {
+      Entries e;
+      for (int outer = 0; outer < m.outerSize(); ++outer)
+        for (Eigen::SparseMatrix<double>::InnerIterator it(m, outer); it; ++it)
+          e[{it.row(), it.col()}] += it.value();
+      return e;
+    };
+    auto max_entry_diff = [](const Entries& a, const Entries& b)
+    {
+      Entries diff = a;
+      for (const auto& [ij, v] : b) diff[ij] -= v;
+      double largest = 0.0;
+      for (const auto& [ij, v] : diff) largest = std::max(largest, std::fabs(v));
+      return largest;
+    };
+
+    // Rectangular GamowTellerMinus (6He 0+ -> 6Li 1+, Nmax = 2):
+    // CSR(ShareGammas) == Eigen(ShareGammas) == CSR/Eigen(MultiShell_phys).
+    U3xU4::ManyNucleonBasis he6(4, 2, 2, 0), li6_1p(3, 3, 2, 2),
+                            li6_3p(3, 3, 2, 6);
+    he6.construct();
+    li6_1p.construct();
+    li6_3p.construct();
+    const int ms = std::max({he6.maxShell(), li6_1p.maxShell(), li6_3p.maxShell()});
+    HO::Table_nljmjmt ho(ms);
+    U3xU4::Table_gelfand gf(ms);
+
+    JT::Operator gt("GamowTellerMinus", 4, 2, hw, 2, ho, gf);
+    JT::OneBodyOperator gt_1b("GamowTellerMinus", hw, 2, 1, ms, ho, gf);
+    const auto gt_csr = entries(gt.matrix_CSR(li6_1p, he6));
+    const auto gt_eig = eigen_entries(gt.matrix_Eigen(li6_1p, he6));
+    const auto gt_1b_csr =
+        entries(U3xU4::MatrixElements_CSR(gt_1b.expand(), li6_1p, he6, gf));
+    const auto gt_1b_eig = eigen_entries(gt_1b.matrix_Eigen(li6_1p, he6));
+    test::near(max_entry_diff(gt_csr, gt_eig), 0.0,
+               "GT- rect CSR vs Eigen", 1e-10, 0);
+    test::near(max_entry_diff(gt_csr, gt_1b_csr), 0.0,
+               "GT- rect ShareGammas vs MultiShell_phys CSR", 1e-10, 0);
+    test::near(max_entry_diff(gt_csr, gt_1b_eig), 0.0,
+               "GT- rect ShareGammas vs MultiShell_phys Eigen", 1e-10, 0);
+
+    // Forbidden rectangular transition (M1 1+ -> 3+, cgcJ == 0):
+    // CSR must return a finalized empty matrix.
+    JT::Operator m1("M1", 3, 3, hw, 2, ho, gf);
+    auto m1_forb = m1.matrix_CSR(li6_3p, li6_1p);
+    test::require(m1_forb.size() == 0 && entries(m1_forb).empty(),
+                  "forbidden M1 returns finalized empty CSR");
+
+    // Square symmetric CoMNumberOp (6Li 1+, Nmax = 2): mirrored CSR == Eigen.
+    JT::Operator ncm("CoMNumberOp", 3, 3, hw, 2, ho, gf);
+    auto ncm_csr_raw = ncm.matrix_CSR(li6_1p);
+    Entries ncm_sym;
+    for (const auto& [ij, v] : entries(ncm_csr_raw))
+    {
+      ncm_sym[ij] += v;
+      if (ij.first != ij.second) ncm_sym[{ij.second, ij.first}] += v;
+    }
+    test::near(max_entry_diff(ncm_sym, eigen_entries(ncm.matrix_Eigen(li6_1p))),
+               0.0, "CoMNumberOp square mirrored CSR vs Eigen", 1e-8, 0);
+  });
+
   sam::finalize();
   return suite.result();
 }

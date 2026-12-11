@@ -114,7 +114,9 @@ namespace U3xU4
 
   struct UnifiedShareGammas
   {
-    const MultiShellTensor_ShareGammas_phys* tensor = nullptr;
+    const SingleShellTensors* gammas_ptr = nullptr;
+    const MultiShellTensor_ShareGammas_phys* share_tensor = nullptr;
+    const OmegaElements* single_omega = nullptr;
     size_t n_shells = 0;
     size_t first_active = 0;
 
@@ -145,10 +147,19 @@ namespace U3xU4
 
     bool is_identity_shell(size_t s) const { return gamma_idx[s] < 0; }
 
+    const SingleShellTensors& orig_gammas() const { return *gammas_ptr; }
+
+    const OmegaElements& orig_omega(uint32_t orig_omega_idx) const
+    {
+      return (share_tensor != nullptr)
+          ? share_tensor->Omegas_LLSSTTstrengths()[orig_omega_idx].first
+          : *single_omega;
+    }
+
     const SingleShellTensor& active_gamma(size_t s) const
     {
       assert(gamma_idx[s] >= 0);
-      return tensor->Gammas()[static_cast<size_t>(gamma_idx[s])];
+      return orig_gammas()[static_cast<size_t>(gamma_idx[s])];
     }
 
     static const U3xU4::irrep& zero_irrep()
@@ -169,10 +180,8 @@ namespace U3xU4
     {
       const uint16_t c = active_prefix[i + 1];
       if (c == 0) return zero_irrep();
-      if (c == 1) return tensor->Gammas()[0].u3u4();
-      return tensor->Omegas_LLSSTTstrengths()[orig_omega_idx]
-          .first[static_cast<size_t>(c - 2)]
-          .u3u4();
+      if (c == 1) return orig_gammas()[0].u3u4();
+      return orig_omega(orig_omega_idx)[static_cast<size_t>(c - 2)].u3u4();
     }
 
     // Coupling multiplicity rhomax of unified oOmega[i].
@@ -180,9 +189,7 @@ namespace U3xU4
     {
       const uint16_t c = active_prefix[i + 1];
       if (c <= 1 || is_identity_shell(i + 1)) return 1;
-      return tensor->Omegas_LLSSTTstrengths()[orig_omega_idx]
-          .first[static_cast<size_t>(c - 2)]
-          .rhomax();
+      return orig_omega(orig_omega_idx)[static_cast<size_t>(c - 2)].rhomax();
     }
 
     // Coupling multiplicity etamax of unified oOmega[i].
@@ -190,32 +197,30 @@ namespace U3xU4
     {
       const uint16_t c = active_prefix[i + 1];
       if (c <= 1 || is_identity_shell(i + 1)) return 1;
-      return tensor->Omegas_LLSSTTstrengths()[orig_omega_idx]
-          .first[static_cast<size_t>(c - 2)]
-          .etamax();
+      return orig_omega(orig_omega_idx)[static_cast<size_t>(c - 2)].etamax();
     }
 
     // Terminal irrep of the unified tensor for branch orig_omega_idx.
     const U3xU4::irrep& terminal_irrep(uint32_t orig_omega_idx) const
     {
-      const auto& orig_omega =
-          tensor->Omegas_LLSSTTstrengths()[orig_omega_idx].first;
-      return orig_omega.empty() ? tensor->Gammas()[0].u3u4()
-                                : orig_omega.back().u3u4();
+      const auto& om = orig_omega(orig_omega_idx);
+      return om.empty() ? orig_gammas()[0].u3u4() : om.back().u3u4();
     }
 
     // Total tensor multiplicity alphamax (invariant under inserting identity
     // shells, since each inserted identity has rhomax = etamax = 1).
     size_t tensor_alphamax(uint32_t orig_omega_idx) const
     {
-      return U3xU4::alphamax(
-          tensor->Gammas(),
-          tensor->Omegas_LLSSTTstrengths()[orig_omega_idx].first);
+      return U3xU4::alphamax(orig_gammas(), orig_omega(orig_omega_idx));
     }
 
     // Unify T with an already-unified (bra, ket) irrep pair in place.
     // Returns true iff at least one coupling branch survives.
     bool unify(const MultiShellTensor_ShareGammas_phys& T,
+               const ManyNucleonBasis::Irrep& bra,
+               const ManyNucleonBasis::Irrep& ket);
+
+    bool unify(const MultiShellTensor_phys& T,
                const ManyNucleonBasis::Irrep& bra,
                const ManyNucleonBasis::Irrep& ket);
 
