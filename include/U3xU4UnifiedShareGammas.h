@@ -1,0 +1,232 @@
+#pragma once
+
+// Zero-copy view of a MultiShellTensor_ShareGammas_phys unified with an
+// already-unified (bra, ket) basis irrep pair.
+//
+// In the hot matrix-element assembly loop, calling unify_tensor() directly
+// allocates oGamma (copying SingleShellTensor objects and creating Identity
+// tensors), allocates oOmega for every surviving coupling branch, and copies
+// each branch's std::vector<labels_type> (bumping std::shared_ptr atomic
+// refcounts across OpenMP threads).
+//
+// UnifiedShareGammas avoids all of that:
+//   - each shell s in [0, n_shells) maps via gamma_idx[s] either to an active
+//     tensor shell tensor->Gammas()[gamma_idx[s]] or to an implicit identity
+//     shell (gamma_idx[s] == -1);
+//   - active_prefix[s] counts active tensor shells in [0..s], which uniquely
+//     determines the unified intermediate coupling oOmega[i] at step i:
+//       * c == 0 (i + 1 < first_active): scalar identity [0,0,0][0,0,0,0]
+//       * c == 1:                        Gamma[0] with rhomax = etamax = 1
+//       * c >= 2, active shell i + 1:    orig_Omega[c - 2] (with its rhomax/etamax)
+//       * c >= 2, identity shell i + 1:  orig_Omega[c - 2].u3u4() with rhomax = etamax = 1
+//   - surviving_omega_idx stores the surviving indices into
+//     tensor->Omegas_LLSSTTstrengths() (no copy of LLSSTTstrengths);
+//   - rho_acbd / eta_acbd cache the u3::Rho / u4::Eta multiplicities checked
+//     during unification so RME evaluation does not recompute them;
+//   - all vectors live inside a reusable thread-local instance so capacities
+//     stabilize after the first few calls (zero heap churn).
+
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <string_view>
+#include <vector>
+
+#include <boost/container_hash/hash.hpp>
+#include <boost/unordered/unordered_flat_map.hpp>
+
+#include <RME.h>
+#include <U3xU4ManyNucleonBasis.h>
+#include <U3xU4MultiShellTensors.h>
+#include <U3xU4SingleShellTensorsRME_Database.h>
+
+namespace U3xU4
+{
+  // Flat reusable buffer holding one intermediate or single-shell RME block.
+  struct RmeStepBuf
+  {
+    std::vector<double> data;
+    size_t af = 0, ai = 0, a0 = 0, rho = 0, eta = 0;
+  };
+
+  // Per-thread flat-map cache for non-trivial single-shell RMEs, avoiding
+  // shared_mutex / per-file mutex contention and vector copies in RME_db::get
+  // during OpenMP assembly. Instantiated inside #pragma omp parallel (one per
+  // thread) so string_view keys pointing into tensors' immutable filename_
+  // strings remain valid for the entire parallel region and memory is freed
+  // immediately on exit.
+  struct SingleRmeThreadCache
+  {
+    struct Key
+    {
+      std::string_view filename;
+      uint64_t f_bits;
+      uint64_t i_bits;
+      bool operator==(const Key&) const = default;
+    };
+
+    struct KeyHash
+    {
+      size_t operator()(const Key& k) const noexcept
+      {
+        size_t h = boost::hash<std::string_view>{}(k.filename);
+        boost::hash_combine(h, k.f_bits);
+        boost::hash_combine(h, k.i_bits);
+        return h;
+      }
+    };
+
+    boost::unordered_flat_map<Key, RmeStepBuf, KeyHash> map;
+
+    static uint64_t pack_gamma(const U3xU4::GammaElement& g)
+    {
+      return (uint64_t(uint8_t(g.lam())) << 48) |
+             (uint64_t(uint8_t(g.mu()))  << 40) |
+             (uint64_t(uint8_t(g.n33())) << 32) |
+             (uint64_t(uint8_t(g.P1()))  << 24) |
+             (uint64_t(uint8_t(g.P2()))  << 16) |
+             (uint64_t(uint8_t(g.P3()))  << 8)  |
+              uint64_t(uint8_t(g.n44()));
+    }
+
+    const RmeStepBuf& get(const U3xU4::SingleShellTensor& t,
+                          const U3xU4::GammaElement& f,
+                          const U3xU4::GammaElement& i,
+                          const U3xU4::Table_gelfand& labels,
+                          U3xU4::RME_db& RMEdb)
+    {
+      const Key key{t.filename(), pack_gamma(f), pack_gamma(i)};
+      if (auto it = map.find(key); it != map.end()) return it->second;
+
+      auto rme = RMEdb.get(t, f, i, labels);
+      assert(!rme.empty());
+      RmeStepBuf buf;
+      buf.af = rme.afmax();
+      buf.ai = rme.aimax();
+      buf.a0 = rme.a0max();
+      buf.rho = rme.rhomax();
+      buf.eta = rme.etamax();
+      buf.data.assign(rme.data().begin(), rme.data().end());
+      auto [it, _] = map.emplace(key, std::move(buf));
+      return it->second;
+    }
+  };
+
+  struct UnifiedShareGammas
+  {
+    const MultiShellTensor_ShareGammas_phys* tensor = nullptr;
+    size_t n_shells = 0;
+    size_t first_active = 0;
+
+    // gamma_idx[s] >= 0 -> active shell tensor->Gammas()[gamma_idx[s]]
+    // gamma_idx[s] == -1 -> spectator (identity) shell
+    std::vector<int16_t> gamma_idx;
+    // active_prefix[s] = number of active shells in [0..s]
+    std::vector<uint16_t> active_prefix;
+
+    // Surviving indices into tensor->Omegas_LLSSTTstrengths().
+    std::vector<uint32_t> surviving_omega_idx;
+
+    // Precomputed u3::Rho(k_omega[i], oOmega[i], b_omega[i]) and
+    // u4::Eta(k_omega[i], oOmega[i], b_omega[i]) for every surviving branch b
+    // and coupling step i in [0, n_shells - 1), indexed as
+    //   b * (n_shells - 1) + i.
+    std::vector<uint16_t> rho_acbd;
+    std::vector<uint16_t> eta_acbd;
+
+    // Scratch buffers reused across unify() calls.
+    std::vector<uint16_t> base_rho_acbd;
+    std::vector<uint16_t> base_eta_acbd;
+    std::vector<uint16_t> cur_rho_acbd;
+    std::vector<uint16_t> cur_eta_acbd;
+
+    bool empty() const { return surviving_omega_idx.empty(); }
+    size_t n_branches() const { return surviving_omega_idx.size(); }
+
+    bool is_identity_shell(size_t s) const { return gamma_idx[s] < 0; }
+
+    const SingleShellTensor& active_gamma(size_t s) const
+    {
+      assert(gamma_idx[s] >= 0);
+      return tensor->Gammas()[static_cast<size_t>(gamma_idx[s])];
+    }
+
+    static const U3xU4::irrep& zero_irrep()
+    {
+      static const U3xU4::irrep kZero(u3::irrep{0, 0, 0},
+                                      u4::irrep{0, 0, 0, 0});
+      return kZero;
+    }
+
+    // Irrep of unified oGamma[s].
+    const U3xU4::irrep& gamma_u3u4(size_t s) const
+    {
+      return is_identity_shell(s) ? zero_irrep() : active_gamma(s).u3u4();
+    }
+
+    // Irrep of unified oOmega[i] for original coupling branch orig_omega_idx.
+    const U3xU4::irrep& omega_u3u4(uint32_t orig_omega_idx, size_t i) const
+    {
+      const uint16_t c = active_prefix[i + 1];
+      if (c == 0) return zero_irrep();
+      if (c == 1) return tensor->Gammas()[0].u3u4();
+      return tensor->Omegas_LLSSTTstrengths()[orig_omega_idx]
+          .first[static_cast<size_t>(c - 2)]
+          .u3u4();
+    }
+
+    // Coupling multiplicity rhomax of unified oOmega[i].
+    int omega_rhomax(uint32_t orig_omega_idx, size_t i) const
+    {
+      const uint16_t c = active_prefix[i + 1];
+      if (c <= 1 || is_identity_shell(i + 1)) return 1;
+      return tensor->Omegas_LLSSTTstrengths()[orig_omega_idx]
+          .first[static_cast<size_t>(c - 2)]
+          .rhomax();
+    }
+
+    // Coupling multiplicity etamax of unified oOmega[i].
+    int omega_etamax(uint32_t orig_omega_idx, size_t i) const
+    {
+      const uint16_t c = active_prefix[i + 1];
+      if (c <= 1 || is_identity_shell(i + 1)) return 1;
+      return tensor->Omegas_LLSSTTstrengths()[orig_omega_idx]
+          .first[static_cast<size_t>(c - 2)]
+          .etamax();
+    }
+
+    // Terminal irrep of the unified tensor for branch orig_omega_idx.
+    const U3xU4::irrep& terminal_irrep(uint32_t orig_omega_idx) const
+    {
+      const auto& orig_omega =
+          tensor->Omegas_LLSSTTstrengths()[orig_omega_idx].first;
+      return orig_omega.empty() ? tensor->Gammas()[0].u3u4()
+                                : orig_omega.back().u3u4();
+    }
+
+    // Total tensor multiplicity alphamax (invariant under inserting identity
+    // shells, since each inserted identity has rhomax = etamax = 1).
+    size_t tensor_alphamax(uint32_t orig_omega_idx) const
+    {
+      return U3xU4::alphamax(
+          tensor->Gammas(),
+          tensor->Omegas_LLSSTTstrengths()[orig_omega_idx].first);
+    }
+
+    // Unify T with an already-unified (bra, ket) irrep pair in place.
+    // Returns true iff at least one coupling branch survives.
+    bool unify(const MultiShellTensor_ShareGammas_phys& T,
+               const ManyNucleonBasis::Irrep& bra,
+               const ManyNucleonBasis::Irrep& ket);
+
+    // Compute RMEs for all surviving branches into `out` (1-to-1 with
+    // surviving_omega_idx). If `single_cache` is provided, non-trivial
+    // single-shell RMEs are served from the thread-local flat cache.
+    void compute_RMEs(const ManyNucleonBasis::Irrep& bra,
+                      const ManyNucleonBasis::Irrep& ket,
+                      const U3xU4::Table_gelfand& labels,
+                      U3xU4::RME_db& RMEdb,
+                      std::vector<sam::RME>& out,
+                      SingleRmeThreadCache* single_cache = nullptr) const;
+  };
+} // namespace U3xU4

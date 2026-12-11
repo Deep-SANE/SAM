@@ -54,10 +54,11 @@ namespace U3xU4
 
     // final tensor coupling stored in GammaElement base class
 
-    // name of binary file that stores RMEs; a function of the labels above,
-    // set by every constructor and by readBinary()
-    std::optional<std::string> filename_;
-    void set_filename();
+    // name of binary file that stores RMEs; eagerly set for non-identity
+    // tensors in constructors and readBinary(), and computed lazily if ever
+    // queried on an identity tensor (which never reads an RME file)
+    mutable std::optional<std::string> filename_;
+    void set_filename() const;
 
   public:
     // Constructor
@@ -76,7 +77,7 @@ namespace U3xU4
           Omega_ads_(Omega_ads),
           Omega_ats_(Omega_ats)
     {
-      set_filename();
+      if (!identity()) set_filename();
     }
 
     // comparison:
@@ -125,7 +126,7 @@ namespace U3xU4
     // Get name of the binary RME file
     const std::string& filename() const 
     { 
-      assert(filename_.has_value());
+      if (!filename_.has_value()) set_filename();
       return *filename_; 
     }
 

@@ -2,6 +2,7 @@
 #include <array>
 #include <map>
 #include <ostream>
+#include <type_traits>
 #include <unordered_map>
 
 #include <boost/container_hash/hash.hpp>
@@ -19,6 +20,7 @@ using utils::print;
 
 #include <U3xU4ManyNucleonBasis.h>
 #include <U3xU4MultiShellTensors.h>
+#include <U3xU4UnifiedShareGammas.h>
 
 #include <sam.h>
 
@@ -429,6 +431,8 @@ namespace U3xU4
     { return (group_start[a + 1] - group_start[a]) >
              (group_start[b + 1] - group_start[b]); });
 
+    const auto label_ids = make_label_ids(labels);
+
 #ifdef DIAGNOSE_MEMORY
     print_rss("after prep phase", mpi_rank, mpi_size);
 #endif
@@ -480,6 +484,12 @@ namespace U3xU4
 {
     sam::initialize_thread();
 #endif
+    U3xU4::WBlockCache w_cache;
+    U3xU4::SingleRmeThreadCache single_rme_cache;
+    U3xU4::IrrepUnifier iu;
+    U3xU4::UnifiedShareGammas uT_view;
+    std::vector<sam::RME> RMEs_buf;
+    std::vector<double> MEs;
 
     // Dynamic loop over term_bra owner groups (heaviest first): each group
     // owns a disjoint set of rows, so threads write straight into `global`
@@ -499,6 +509,7 @@ namespace U3xU4
       // publish this pair's terminal-irrep block so the per-thread coupling-
       // coefficient tables reuse within the block and drop it on change
       g_asm_block = block_id_of_ci[ci];
+      w_cache.set_block(g_asm_block);
 
       const auto& tensors2 = connected_tensors[connected_tensors_id];
       {
@@ -547,8 +558,7 @@ namespace U3xU4
                 print(" ; omega = {}", ket.omega);
                 print(" ; kappamax LL zetamax SS TT offset = {}\n", ket_labels);
 */
-                // unify bra and ket irreps
-                U3xU4::IrrepUnifier iu;
+                // unify bra and ket irreps (reusing thread-local buffers in iu)
                 const auto& [ubra, uket] = iu.unify(bra, ket);
                 // extract the last irreps
                 const auto& ket_irr = (ubra.omega.empty())
@@ -557,18 +567,60 @@ namespace U3xU4
                              ? ubra.gamma[0].u3u4() : ubra.omega.back().u3u4();
 
                 // MEs block for this irrep pair, stored row-major in a
-                // thread-local flat buffer that only grows -- no per-pair
+                // per-thread flat buffer that only grows -- no per-pair
                 // allocation and no Eigen dense matrix. Element (i, j) is at
                 // MEs[i * C + j]. assign() reuses the buffer when R*C fits the
                 // existing capacity and zeroes the used region.
                 const size_t R = bra_amax * bra_dim;
                 const size_t C = ket_amax * ket_dim;
-                thread_local std::vector<double> MEs;
                 MEs.assign(R * C, 0.0);
 
                 for (const auto& tensor_id : tensors2)
                 {
                   const auto& tensor = tensors[tensor_id];
+
+                  if constexpr (std::is_same_v<TensorType, MultiShellTensor_ShareGammas_phys>)
+                  {
+                    ASM_TIC(_t_unify);
+                    const bool ok = uT_view.unify(tensor, ubra, uket);
+                    ASM_TOC(unify, _t_unify);
+                    if (!ok) continue;
+
+                    ASM_TIC(_t_rme);
+                    uT_view.compute_RMEs(ubra, uket, gelfand_labels, RMEdb,
+                                         RMEs_buf, &single_rme_cache);
+                    ASM_TOC(rme, _t_rme);
+                    assert(RMEs_buf.size() == uT_view.n_branches());
+
+#ifdef TIME_ASSEMBLY
+                    AsmScope _sw(g_asm_prof[ASM_TID].work);
+#endif
+                    const auto& all_branches = tensor.Omegas_LLSSTTstrengths();
+                    const uint32_t bra_lbl_id = label_ids[bra_id];
+                    const uint32_t ket_lbl_id = label_ids[ket_id];
+                    for (size_t rme_id = 0; rme_id < RMEs_buf.size(); rme_id++)
+                    {
+                      const uint32_t orig_idx = uT_view.surviving_omega_idx[rme_id];
+                      const auto& rmes = RMEs_buf[rme_id];
+                      const auto& LLSSTTstrengths = all_branches[orig_idx].second;
+                      const auto& irr = uT_view.terminal_irrep(orig_idx);
+                      const size_t tensor_amax = uT_view.tensor_alphamax(orig_idx);
+                      const auto rhomax = rmes.rhomax(), etamax = rmes.etamax();
+
+                      const auto& W = w_cache.get_or_build(
+                          static_cast<uint32_t>(tensor_id), orig_idx,
+                          bra_lbl_id, ket_lbl_id,
+                          bra_irr, ket_irr, irr,
+                          bra_labels, bra_dim, ket_labels, ket_dim,
+                          tensor_amax, rhomax, etamax, LLSSTTstrengths,
+                          cgcJ, JJ, JJ_opt, JJ, MMT, MMT_opt, MMT,
+                          cgcs, racah9, wigU3SO3db, wigU4SU2SU2db);
+
+                      w_cache.accumulate(rmes, W, bra_amax, bra_dim,
+                                         ket_amax, ket_dim, MEs.data());
+                    }
+                    continue;
+                  }
 
                   // std::cout << "Before unified: " << tensor << std::endl;
                   ASM_TIC(_t_unify);
@@ -626,7 +678,6 @@ namespace U3xU4
                           const auto& ket_TT = ket_label[4];
                           const auto& ket_label_offset = ket_label[5];
 
-                          // std::cout << "Start to calculate coupling coeffs" << std::endl;
                           auto cgcT = cgcs.get({ket_TT, TT, bra_TT, MMT, MMT_opt, MMT});
                           auto cgcU2 = cgcJ * cgcT * racah9.get({ket_LL, ket_SS, JJ,
                                                                  LL, SS, JJ_opt,
@@ -644,7 +695,6 @@ namespace U3xU4
                             irr.P1(), irr.P2(), irr.P3(), SS, TT,
                             bra_irr.P1(), bra_irr.P2(), bra_irr.P3(), bra_SS, bra_TT);
                           if (cgcU4.empty()) continue;
-                          // std::cout << "Finish calculating coupling coeffs" << std::endl;
 
                           // std::cout << "Start to calculate FMEs" << std::endl;
                           for (size_t bra_a = 0; bra_a < bra_amax; bra_a++)
@@ -727,19 +777,30 @@ namespace U3xU4
                   Eigen::Index i_ = i + bra_offset;
 		              assert(i_ >= 0 && i_ < dim);
 
+#ifdef EXPLOIT_SYMMETRIC
+                  // On diagonal blocks (bra_offset == ket_offset), only emit
+                  // the lower triangle j <= i so upper-triangle entries in MEs
+                  // are never folded onto the lower triangle a second time.
+                  const size_t j_end = (bra_offset == ket_offset) ? (i + 1) : C;
+                  for (size_t j = 0; j < j_end; j++)
+                  {
+                    Eigen::Index j_ = j + ket_offset;
+		                assert(j_ >= 0 && j_ < dim);
+
+                    double v = MEs[i * C + j];
+                    if (std::fabs(v) > 1e-8)
+                      global.add(std::max(i_, j_), std::min(i_, j_), v);
+                  }
+#else
                   for (size_t j = 0; j < C; j++)
                   {
                     Eigen::Index j_ = j + ket_offset;
 		                assert(j_ >= 0 && j_ < dim);
 
                     double v = MEs[i * C + j];
-#ifdef EXPLOIT_SYMMETRIC
-                    if (std::fabs(v) > 1e-8)
-                      global.add(std::max(i_, j_), std::min(i_, j_), v);
-#else
                     if (std::fabs(v) > 1e-8) global.add(i_, j_, v);
-#endif
                   }
+#endif
                 }
                 // std::cout << "Finish filling sparse matrix; " << std::endl;
               }
@@ -762,11 +823,9 @@ namespace U3xU4
                 << std::chrono::duration<double>(_now - _asm_compute0).count()
                 << " s" << std::endl;
       double _u = 0, _r = 0, _w = 0;
-      for (const auto& _s : g_asm_prof)
-        { _u += _s.unify; _r += _s.rme; _w += _s.work; }
+      for (const auto& _s : g_asm_prof) { _u += _s.unify; _r += _s.rme; _w += _s.work; }
       std::cerr << "[assembly]   (thread-summed) unify=" << _u
-                << "  rme=" << _r << "  work(coeff+accum)=" << _w
-                << " s" << std::endl;
+                << "  rme=" << _r << "  work=" << _w << " s" << std::endl;
     }
     auto _asm_finalize0 = std::chrono::high_resolution_clock::now();
 #endif
@@ -1136,6 +1195,9 @@ namespace U3xU4
     { return (group_start[a + 1] - group_start[a]) >
              (group_start[b + 1] - group_start[b]); });
 
+    const auto bras_label_ids = make_label_ids(bras_labels);
+    const auto kets_label_ids = make_label_ids(kets_labels);
+
     auto end = std::chrono::high_resolution_clock::now();
     auto elapsed = std::chrono::duration_cast<std::chrono::duration<double>>(end - start);
 #ifdef USE_MPI
@@ -1160,6 +1222,12 @@ namespace U3xU4
 {
     sam::initialize_thread();
 #endif
+    U3xU4::WBlockCache w_cache;
+    U3xU4::SingleRmeThreadCache single_rme_cache;
+    U3xU4::IrrepUnifier iu;
+    U3xU4::UnifiedShareGammas uT_view;
+    std::vector<sam::RME> RMEs_buf;
+    std::vector<double> MEs;
 
     // Dynamic loop over term_bra owner groups (heaviest first): each group
     // owns a disjoint set of rows, so threads write straight into `global`
@@ -1176,6 +1244,7 @@ namespace U3xU4
 
       // publish this pair's terminal-irrep block for the block-local caches
       g_asm_block = block_id_of_ci[ci];
+      w_cache.set_block(g_asm_block);
 
       const auto& tensors2 = connected_tensors[connected_tensors_id];
       {
@@ -1193,24 +1262,66 @@ namespace U3xU4
         size_t ket_dim = ket_labels.back()[5] +
                          ket_labels.back()[0] * ket_labels.back()[2];
 
-        // unify bra and ket irreps
-        U3xU4::IrrepUnifier iu;
+        // unify bra and ket irreps (reusing thread-local buffers in iu)
         const auto& [ubra, uket] = iu.unify(bra, ket);
         const auto& ket_irr = (ubra.omega.empty())
                      ? uket.gamma[0].u3u4() : uket.omega.back().u3u4();
         const auto& bra_irr = (ubra.omega.empty())
                      ? ubra.gamma[0].u3u4() : ubra.omega.back().u3u4();
 
-        // MEs block for this irrep pair, row-major in a thread-local flat
+        // MEs block for this irrep pair, row-major in a per-thread flat
         // buffer that only grows. Element (i, j) is at MEs[i * C + j].
         const size_t R = bra_amax * bra_dim;
         const size_t C = ket_amax * ket_dim;
-        thread_local std::vector<double> MEs;
         MEs.assign(R * C, 0.0);
 
         for (const auto& tensor_id : tensors2)
         {
           const auto& tensor = tensors[tensor_id];
+
+          if constexpr (std::is_same_v<TensorType, MultiShellTensor_ShareGammas_phys>)
+          {
+            ASM_TIC(_t_unify);
+            const bool ok = uT_view.unify(tensor, ubra, uket);
+            ASM_TOC(unify, _t_unify);
+            if (!ok) continue;
+
+            ASM_TIC(_t_rme);
+            uT_view.compute_RMEs(ubra, uket, gelfand_labels, RMEdb,
+                                 RMEs_buf, &single_rme_cache);
+            ASM_TOC(rme, _t_rme);
+            assert(RMEs_buf.size() == uT_view.n_branches());
+
+#ifdef TIME_ASSEMBLY
+            AsmScope _sw(g_asm_prof[ASM_TID].work);
+#endif
+            const auto& all_branches = tensor.Omegas_LLSSTTstrengths();
+            const uint32_t bra_lbl_id = bras_label_ids[bra_id];
+            const uint32_t ket_lbl_id = kets_label_ids[ket_id];
+            for (size_t rme_id = 0; rme_id < RMEs_buf.size(); rme_id++)
+            {
+              const uint32_t orig_idx = uT_view.surviving_omega_idx[rme_id];
+              const auto& rmes = RMEs_buf[rme_id];
+              const auto& LLSSTTstrengths = all_branches[orig_idx].second;
+              const auto& irr = uT_view.terminal_irrep(orig_idx);
+              const size_t tensor_amax = uT_view.tensor_alphamax(orig_idx);
+              const auto rhomax = rmes.rhomax(), etamax = rmes.etamax();
+
+              const auto& W = w_cache.get_or_build(
+                  static_cast<uint32_t>(tensor_id), orig_idx,
+                  bra_lbl_id, ket_lbl_id,
+                  bra_irr, ket_irr, irr,
+                  bra_labels, bra_dim, ket_labels, ket_dim,
+                  tensor_amax, rhomax, etamax, LLSSTTstrengths,
+                  cgcJ, kets_JJ, JJ_opt, bras_JJ,
+                  kets_MMT, MMT_opt, bras_MMT,
+                  cgcs, racah9, wigU3SO3db, wigU4SU2SU2db);
+
+              w_cache.accumulate(rmes, W, bra_amax, bra_dim,
+                                 ket_amax, ket_dim, MEs.data());
+            }
+            continue;
+          }
 
           ASM_TIC(_t_unify);
           auto uT = U3xU4::unify_tensor(tensor, ubra, uket);
