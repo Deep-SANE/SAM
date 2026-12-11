@@ -13,8 +13,8 @@
 // by the test Makefile) into the temporary one; without them the cases are
 // skipped.
 //
-// Reference numbers were produced by this code (SAM main, Nov 2026) with the
-// data-v1 release.
+// Reference numbers were produced by this code and verified against the
+// data-v2 (maxShell = 14) release.
 
 #include <cstdlib>
 #include <filesystem>

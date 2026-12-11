@@ -1,10 +1,11 @@
 # SAM data release
 
-Expanding an operator into U(3)xU(4) tensors is the most expensive step before a
-SAM calculation. This release provides precomputed expansions of the one- and
-two-body operators below, so they don't need to be recomputed. The files are
-published as assets of the GitHub release named in `manifest.tsv`, and `make
-data` downloads them.
+Before computing matrix elements, SAM represents each operator as a sum of
+U(3)xU(4) tensors. This release (`data-v2`) provides precomputed `maxShell = 14`
+expansions of the one- and two-body operators below — including six bare chiral
+NN interactions — so you can run calculations right away without generating or
+expanding interaction matrix-element files. The files are published as assets of
+the GitHub release named in `manifest.tsv`, and `make data` downloads them.
 
 ## Getting the data
 
@@ -17,9 +18,10 @@ make data-list       # show what the release contains
 
 Each file lands at `<data dir>/<Body>/<Operator>/Expansion/<Operator>_hw20`,
 which is where SAM looks for it. A copy of this README and of `manifest.tsv`
-goes into `<data dir>/data_release/`, so the list sits next to the data. Files that are already present and correct are
-skipped. To put the data somewhere else for one run, use
-`make data SAM_DATA_DIR=/path`.
+goes into `<data dir>/data_release/`, so the list sits next to the data. Files
+that are already present and correct are skipped. To upgrade an existing
+`data-v1` directory to `data-v2`, run `make data FORCE=1`. To put the data
+somewhere else for one run, use `make data SAM_DATA_DIR=/path`.
 
 ## Checking the files
 
@@ -70,10 +72,13 @@ and SAM can't detect it while reading. For that reason:
 was made with Nmax = maxShell and no valence shell). A one-body file serves a
 calculation whose maxShell (valence shell v + Nmax) is not larger. A two-body
 file holds the pairs of up to maxShell quanta, and a calculation needs pairs of
-up to 2v + Nmax quanta: the maxShell-14 interactions serve 4He up to Nmax = 14
-and p-shell nuclei up to Nmax = 12. Only bare NN interactions are included in
-the release; with the J-scheme expander, SRG-evolved or custom interactions can
-be expanded locally in about a minute up to maxShell = 14. Otherwise,
+up to 2v + Nmax quanta: the maxShell-14 interactions serve 4He up to Nmax = 14,
+p-shell nuclei up to Nmax = 12, and sd-shell nuclei up to Nmax = 10. Symmetric
+two-body expansions store only the lower-triangle-active tensors (omitting
+upper-triangle-only partners that never contribute to the symmetric Hamiltonian
+matrix). Only bare NN interactions are included in the release; with the
+J-scheme expander, SRG-evolved or custom interactions can be expanded locally in
+about a minute up to maxShell = 14. Otherwise,
 or when a file is missing, SAM stops with a message: expanding is never started
 automatically from a matrix calculation. To expand or extend an operator
 yourself, copy `app/tutorial/OneBodyOperatorJT.cpp` or
@@ -95,8 +100,10 @@ little-endian), then the tensors. The files were written on a little-endian
 
 ## Not included
 
-Log files, expansions to smaller Nmax, other hw values, the rmes, hws and
-decomp_phys caches (SAM regenerates them), and the interaction input files.
+Log files, expansions to smaller Nmax, other hw values, SRG-evolved or custom
+interactions (expand locally with `TwoBodyOperatorJT`), the `rmes` and `hws`
+caches (SAM generates them on demand; `decomp_phys` is only used by the
+single-/multi-shell decomposition tutorials), and the interaction input files.
 
 ## For maintainers
 

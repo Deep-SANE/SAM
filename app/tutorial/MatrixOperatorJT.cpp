@@ -48,8 +48,8 @@ int main(int argc, char* argv[])
   //   "Hamiltonian with <interaction>": relative kinetic energy + the
   //     interaction + a Lawson term that pushes spurious center-of-mass
   //     excitations up. Released interactions (make data-list):
-  //     N2LO_opt_bare, N2LO_opt_srg2.0, N2LO_sat_bare, N3LO_EMN500_bare,
-  //     N4LO_EMN500_bare, N3LO_EM500_srg2.0
+  //     N2LO_EMN500_bare, N2LO_opt_bare, N2LO_sat_bare, N3LO_EM500_bare,
+  //     N3LO_EMN500_bare, N4LO_EMN500_bare
   //   or any scalar operator, e.g. "L.L", "L.S", "Kinetic", "CoMNumberOp"
   std::string name = "Hamiltonian with N2LO_opt_bare";
 

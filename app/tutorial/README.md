@@ -69,7 +69,7 @@ calculation, and stops with a message pointing here when a file is missing.
 | Program | What it does |
 |---|---|
 | `OneBodyOperatorJT` | Expands a one-body operator (radii, E2, M1, Fermi, Gamow-Teller, ...) and writes its file. Seconds. |
-| `TwoBodyOperatorJT` | Expands a two-body operator or interaction, or extends an existing file to a larger maxShell. Expensive for interactions: run on a cluster. |
+| `TwoBodyOperatorJT` | Expands a two-body operator or interaction (e.g. SRG-evolved or custom potentials not in the release), or extends an existing file to a larger maxShell. Takes ~1 minute up to `maxShell = 14` on a multi-core CPU with the J-scheme expander. |
 | `TensorAnalyzer` | Groups the tensors of an expansion by U(3), U(4), L and S, with statistics of their strengths. |
 
 ## Tensors and reduced matrix elements

@@ -93,7 +93,7 @@ def main():
   ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
   ap.add_argument("--data-dir", required=True, type=Path)
   ap.add_argument("--out", required=True, type=Path)
-  ap.add_argument("--release", required=True, help="release tag, e.g. data-v1")
+  ap.add_argument("--release", required=True, help="release tag, e.g. data-v2")
   args = ap.parse_args()
 
   here = Path(__file__).resolve().parent

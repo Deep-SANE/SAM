@@ -11,7 +11,7 @@ SAM constructs symmetry-adapted many-nucleon bases, computes and expands single-
 ## Key Capabilities
 
 - **Many-Nucleon Basis Construction** — Construct multi-shell symmetry-adapted bases labelled by proton/neutron numbers, $N_{\max}$, $\mathrm{U(3)}\times\mathrm{U(4)}$ irreps, angular momentum $L$, spin $S$, total angular momentum $J$, and isospin $T$.
-- **Tensor Expansion of Operators** — Exact decomposition of one- and two-body operators (e.g., kinetic energy and chiral EFT potentials) into $\mathrm{U(3)}\times\mathrm{U(4)}$ tensor components.
+- **Tensor Expansion of Operators** — Fast J-scheme tree recoupling of one- and two-body operators (e.g., kinetic energy and chiral EFT potentials) into $\mathrm{U(3)}\times\mathrm{U(4)}$ tensor components (`maxShell = 14` in ~1 minute on a multi-core CPU).
 - **Electroweak & Transition Operators** — Evaluation of electromagnetic ($E2$, $M1$, radius) and weak transition operators (Fermi, Gamow-Teller $\beta$-decay).
 - **Hybrid Parallel Evaluation** — Hybrid OpenMP and MPI multi-node evaluation of multi-shell tensor matrix elements with dynamic work distribution.
 - **Eigenvalues & Observables** — Large-scale sparse symmetric diagonalization powered by Spectra, CSR storage, and deterministic parallel Lanczos.
@@ -39,9 +39,9 @@ many more than 8: each of the heavier sources needs about 1 GB of memory to
 compile, and a shared login node is not yours alone.
 
 ### Data Directory and Released Data
-`make config` asks where SAM should keep its data (operator expansions, rmes, hws, decompositions). The default is `SAM/data`. On a cluster, give a path on a work file system instead (e.g. `/work/$USER/sam-data`): the data then lives there and `SAM/data` becomes a link to it. The chosen path is built into the binaries; setting the `SAM_DATA_DIR` environment variable overrides it at run time.
+`make config` asks where SAM should keep its data (operator expansions, `rmes`, `hws`). The default is `SAM/data`. On a cluster, give a path on a work file system instead (e.g. `/work/$USER/sam-data`): the data then lives there and `SAM/data` becomes a link to it. The chosen path is built into the binaries; setting the `SAM_DATA_DIR` environment variable overrides it at run time.
 
-Expanding operators is the most expensive step, so precomputed expansions are released with SAM:
+Precomputed `maxShell = 14` expansions of the standard one- and two-body operators and six bare chiral NN interactions are released with SAM (`data-v2`), so you can run calculations right away:
 
 ```bash
 make data          # download the released expansions into the data directory
@@ -74,7 +74,7 @@ Run `./config/configure.sh --help` for available options:
 - `python/` — Optional `pybind11` Python extension (`pysam.cpp`, `Makefile` -> `python/sam.so`), built with `make python`.
 - `test/` — Regression tests run by `make test` (see [test/README.md](test/README.md)).
 - `utils/` — Self-contained numerical utilities (CSRMatrix, Spectra eigensolver, compatibility forwarding to `u3lib/utils`).
-- `data/` — Data directory (or a link to it): operator expansions, interaction matrix elements, tensor decompositions and precomputed databases. Not tracked by git.
+- `data/` — Data directory (or a link to it): operator expansions, interaction matrix elements, precomputed single-shell RME and HWS caches (`rmes`, `hws`), and saved eigenpairs. Not tracked by git.
 
 ---
 

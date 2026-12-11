@@ -159,9 +159,9 @@ Operator matrices (`JT::Operator::matrix_CSR`):
 ## Reference values
 
 The expected numbers are written in the test sources next to each example.
-They were produced by this code on Linux (GCC 13, Open MPI) in November 2026.
-If a deliberate change in conventions alters them, update them there and say
-why in the commit message.
+They were produced by this code on Linux (GCC 13, Open MPI) in November–December
+2026. If a deliberate change in conventions alters them, update them there and
+say why in the commit message.
 
 ## Adding a test
 
