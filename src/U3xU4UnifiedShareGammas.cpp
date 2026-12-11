@@ -1,0 +1,558 @@
+// Implementation of UnifiedShareGammas::unify() and compute_RMEs():
+// zero-copy tensor unification + leading-spectator skip, Omega prefix sharing,
+// per-thread single-shell RME caching, and factored GEMM RME contraction.
+
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+#include <U3xU4GammaOmega.h>
+#include <U3xU4irrep.h>
+#include <U3xU4ManyNucleonBasis.h>
+#include <U3xU4MultiShellTensors.h>
+#include <U3xU4MultiShellTensorsRME_contract.h>
+#include <U3xU4MultiShellTensorsRME_u9cache.h>
+#include <U3xU4SingleShellTensors.h>
+#include <U3xU4UnifiedShareGammas.h>
+
+#define FRONT_CREATE // same as lsu3shell
+//#define REAR_CREATE
+
+namespace U3xU4
+{
+  namespace
+  {
+    inline bool same_su3_su4(const U3xU4::irrep& a, const U3xU4::irrep& b)
+    {
+      return a.su3() == b.su3() &&
+             a.P1() == b.P1() && a.P2() == b.P2() && a.P3() == b.P3();
+    }
+
+    // Uncoupling phase directly from a zero-copy UnifiedShareGammas view.
+    int8_t uncoupling_phase(const UnifiedShareGammas& uT,
+                            const ManyNucleonBasis::Irrep& bra,
+                            const ManyNucleonBasis::Irrep& ket)
+    {
+      if (bra.omega.empty())
+        return 1;
+
+      auto shell_ops = [&](size_t s) -> int
+      {
+        if (uT.is_identity_shell(s)) return 0;
+        const auto& G = uT.active_gamma(s);
+        return G.num_ads() + G.num_ats();
+      };
+
+      int G1 = shell_ops(0),
+          G2 = shell_ops(1),
+          g1_ket = ket.gamma[0].particles(), g2_ket = ket.gamma[1].particles(),
+          g1_bra = bra.gamma[0].particles(), g2_bra = bra.gamma[1].particles();
+
+#ifdef FRONT_CREATE
+      int phi = g1_ket * G2 + g2_bra * (G1 + g1_ket + g1_bra);
+      int8_t phase = (phi % 2 == 0) ? 1 : -1;
+#endif
+#ifdef REAR_CREATE
+      int phi = g2_bra * G1 + g1_ket * (G2 + g2_ket + g2_bra);
+      int8_t phase = (phi % 2 == 0) ? 1 : -1;
+#endif
+
+      for (size_t i = 2; i < bra.gamma.size(); i++)
+      {
+        g1_bra += g2_bra;
+        G1 += G2;
+        g1_ket += g2_ket;
+
+        g2_bra = bra.gamma[i].particles();
+        G2 = shell_ops(i);
+        g2_ket = ket.gamma[i].particles();
+
+#ifdef FRONT_CREATE
+        int phi = g1_ket * G2 + g2_bra * (G1 + g1_ket + g1_bra);
+        phase *= (phi % 2 == 0) ? 1 : -1;
+#endif
+#ifdef REAR_CREATE
+        int phi = g2_bra * G1 + g1_ket * (G2 + g2_ket + g2_bra);
+        phase *= (phi % 2 == 0) ? 1 : -1;
+#endif
+      }
+
+      assert((phase == 1) || (phase == -1));
+      return phase;
+    }
+  } // namespace
+
+  bool UnifiedShareGammas::unify(const MultiShellTensor_ShareGammas_phys& T,
+                                 const ManyNucleonBasis::Irrep& bra,
+                                 const ManyNucleonBasis::Irrep& ket)
+  {
+    const auto& Gamma = T.Gammas();
+    const auto& Omega_LLSSTTstrengths = T.Omegas_LLSSTTstrengths();
+
+    const auto& b_gamma = bra.gamma;
+    const auto& b_omega = bra.omega;
+    const auto& k_gamma = ket.gamma;
+    const auto& k_omega = ket.omega;
+
+    assert(b_omega.size() + 1 == b_gamma.size());
+    assert(k_omega.size() + 1 == k_gamma.size());
+    assert(k_gamma.size() == b_gamma.size());
+
+    const size_t ns = b_gamma.size();
+    const size_t ng = Gamma.size();
+
+    tensor = &T;
+    n_shells = ns;
+    surviving_omega_idx.clear();
+    rho_acbd.clear();
+    eta_acbd.clear();
+
+    if (ns == 0 || ng == 0 || ng > ns) return false;
+
+    gamma_idx.resize(ns);
+    active_prefix.resize(ns);
+
+    // Pass 1: match ascending shells and reject immediately on any spectator
+    // shell mismatch (b_gamma != k_gamma) or missing tensor shell, before
+    // paying for single-shell RME_exist (u3::Rho / u4::Eta).
+    size_t i_Gamma = 0;
+    first_active = ns;
+    for (size_t s = 0; s < ns; ++s)
+    {
+      const int shell = b_gamma[s].shell();
+      if (i_Gamma < ng && Gamma[i_Gamma].shell() == shell)
+      {
+        if (first_active == ns) first_active = s;
+        gamma_idx[s] = static_cast<int16_t>(i_Gamma);
+        ++i_Gamma;
+      }
+      else
+      {
+        if (b_gamma[s] != k_gamma[s]) return false;
+        gamma_idx[s] = -1;
+      }
+      active_prefix[s] = static_cast<uint16_t>(i_Gamma);
+    }
+    if (i_Gamma != ng) return false;
+
+    // Pass 2: verify single-shell RME existence on active shells only.
+    for (size_t s = first_active; s < ns; ++s)
+    {
+      if (gamma_idx[s] >= 0)
+      {
+        if (!Gamma[static_cast<size_t>(gamma_idx[s])].RME_exist(b_gamma[s],
+                                                                k_gamma[s]))
+          return false;
+      }
+    }
+
+    const size_t n_omega = b_omega.size(); // ns - 1
+    const size_t n_branches_in = Omega_LLSSTTstrengths.size();
+    if (n_branches_in == 0) return false;
+
+    // Single-shell unified state: no inter-shell couplings to check.
+    if (n_omega == 0)
+    {
+      surviving_omega_idx.reserve(n_branches_in);
+      for (size_t b = 0; b < n_branches_in; ++b)
+        surviving_omega_idx.push_back(static_cast<uint32_t>(b));
+      return true;
+    }
+
+    // Pass 3: check all Omega-independent coupling steps (where active_prefix
+    // is 0 [identity] or 1 [Gamma[0]]) ONCE for the whole ShareGammas tensor.
+    base_rho_acbd.resize(n_omega);
+    base_eta_acbd.resize(n_omega);
+    size_t first_dep_i = n_omega;
+
+    const auto& G0_u3 = Gamma[0].u3();
+    const auto& G0_u4 = Gamma[0].u4();
+
+    for (size_t i = 0; i < n_omega; ++i)
+    {
+      const uint16_t c = active_prefix[i + 1];
+      if (c == 0)
+      {
+        // Unified oOmega[i] is scalar identity [0,0,0][0,0,0,0]:
+        // Rho(k, 0, b) = delta_{su3(k),su3(b)}, Eta(k, 0, b) = delta_{su4(k),su4(b)}.
+        if (!same_su3_su4(k_omega[i].u3u4(), b_omega[i].u3u4()))
+          return false;
+        base_rho_acbd[i] = 1;
+        base_eta_acbd[i] = 1;
+      }
+      else if (c == 1)
+      {
+        const int rho = u3::Rho(k_omega[i].u3(), G0_u3, b_omega[i].u3());
+        if (rho == 0) return false;
+        const int eta = u4::Eta(k_omega[i].u4(), G0_u4, b_omega[i].u4());
+        if (eta == 0) return false;
+        base_rho_acbd[i] = static_cast<uint16_t>(rho);
+        base_eta_acbd[i] = static_cast<uint16_t>(eta);
+      }
+      else
+      {
+        first_dep_i = i;
+        break;
+      }
+    }
+
+    // Single active shell (ng == 1): every step has c <= 1, so all branches
+    // survive with identical multiplicities.
+    if (first_dep_i == n_omega)
+    {
+      surviving_omega_idx.reserve(n_branches_in);
+      rho_acbd.reserve(n_branches_in * n_omega);
+      eta_acbd.reserve(n_branches_in * n_omega);
+      for (size_t b = 0; b < n_branches_in; ++b)
+      {
+        surviving_omega_idx.push_back(static_cast<uint32_t>(b));
+        rho_acbd.insert(rho_acbd.end(), base_rho_acbd.begin(), base_rho_acbd.end());
+        eta_acbd.insert(eta_acbd.end(), base_eta_acbd.begin(), base_eta_acbd.end());
+      }
+      return true;
+    }
+
+    // Pass 4: check Omega-dependent steps i in [first_dep_i, n_omega), reusing
+    // validated prefix multiplicities and short-circuiting repeated failures.
+    cur_rho_acbd.resize(n_omega);
+    cur_eta_acbd.resize(n_omega);
+
+    const U3xU4::OmegaElements* prev_omega = nullptr;
+    size_t prev_valid_i = first_dep_i;
+
+    size_t last_fail_m = 0;
+    const U3xU4::irrep* last_fail_irr = nullptr;
+
+    for (size_t b = 0; b < n_branches_in; ++b)
+    {
+      const auto& Omega = Omega_LLSSTTstrengths[b].first;
+      assert(Omega.size() + 1 == ng);
+
+      if (last_fail_irr != nullptr &&
+          same_su3_su4(Omega[last_fail_m].u3u4(), *last_fail_irr))
+        continue;
+
+      size_t start_i = first_dep_i;
+      if (prev_omega != nullptr)
+      {
+        while (start_i < prev_valid_i)
+        {
+          const size_t m = static_cast<size_t>(active_prefix[start_i + 1] - 2);
+          if (!same_su3_su4(Omega[m].u3u4(), (*prev_omega)[m].u3u4())) break;
+          ++start_i;
+        }
+      }
+
+      bool couple = true;
+      size_t i = start_i;
+      for (; i < n_omega; ++i)
+      {
+        const size_t m = static_cast<size_t>(active_prefix[i + 1] - 2);
+        const auto& o_irr = Omega[m];
+        const int rho = u3::Rho(k_omega[i].u3(), o_irr.u3(), b_omega[i].u3());
+        if (rho == 0)
+        {
+          couple = false;
+          last_fail_m = m;
+          last_fail_irr = &o_irr.u3u4();
+          break;
+        }
+        const int eta = u4::Eta(k_omega[i].u4(), o_irr.u4(), b_omega[i].u4());
+        if (eta == 0)
+        {
+          couple = false;
+          last_fail_m = m;
+          last_fail_irr = &o_irr.u3u4();
+          break;
+        }
+        cur_rho_acbd[i] = static_cast<uint16_t>(rho);
+        cur_eta_acbd[i] = static_cast<uint16_t>(eta);
+      }
+
+      prev_omega = &Omega;
+      prev_valid_i = i;
+
+      if (couple)
+      {
+        surviving_omega_idx.push_back(static_cast<uint32_t>(b));
+        rho_acbd.insert(rho_acbd.end(),
+                        base_rho_acbd.begin(),
+                        base_rho_acbd.begin() + static_cast<std::ptrdiff_t>(first_dep_i));
+        rho_acbd.insert(rho_acbd.end(),
+                        cur_rho_acbd.begin() + static_cast<std::ptrdiff_t>(first_dep_i),
+                        cur_rho_acbd.end());
+        eta_acbd.insert(eta_acbd.end(),
+                        base_eta_acbd.begin(),
+                        base_eta_acbd.begin() + static_cast<std::ptrdiff_t>(first_dep_i));
+        eta_acbd.insert(eta_acbd.end(),
+                        cur_eta_acbd.begin() + static_cast<std::ptrdiff_t>(first_dep_i),
+                        cur_eta_acbd.end());
+      }
+    }
+
+    return !surviving_omega_idx.empty();
+  }
+
+  void UnifiedShareGammas::compute_RMEs(const ManyNucleonBasis::Irrep& bra,
+                                        const ManyNucleonBasis::Irrep& ket,
+                                        const U3xU4::Table_gelfand& labels,
+                                        U3xU4::RME_db& RMEdb,
+                                        std::vector<sam::RME>& out,
+                                        SingleRmeThreadCache* single_cache) const
+  {
+    assert(bra.gamma.size() == ket.gamma.size());
+    assert(n_shells == ket.gamma.size());
+    assert(bra.omega.size() == ket.omega.size());
+    assert(ket.gamma.size() == ket.omega.size() + 1);
+
+    const size_t n_br = surviving_omega_idx.size();
+    const size_t n_omega = bra.omega.size();
+    const auto& all_branches = tensor->Omegas_LLSSTTstrengths();
+
+    out.resize(n_br);
+    const auto phase = uncoupling_phase(*this, bra, ket);
+
+    thread_local std::vector<RmeStepBuf> single_bufs;
+    thread_local std::vector<RmeStepBuf> prefix_bufs;
+    thread_local std::vector<uint8_t> single_ready;
+    thread_local std::vector<size_t> branch_order;
+    thread_local rme_detail::RmeContractWorkspace ws;
+
+    if (single_bufs.size() < n_shells) single_bufs.resize(n_shells);
+    if (prefix_bufs.size() < n_shells) prefix_bufs.resize(n_shells);
+    single_ready.assign(n_shells, 0);
+
+    constexpr double kSqrt2 = 1.4142135623730950488016887242097;
+
+    auto get_single = [&](size_t k) -> const RmeStepBuf&
+    {
+      if (!single_ready[k])
+      {
+        auto& sb = single_bufs[k];
+        const auto& f = bra.gamma[k];
+        const auto& i = ket.gamma[k];
+        if (is_identity_shell(k))
+        {
+          const size_t amax = f.alphamax();
+          assert(f == i);
+          sb.af = amax;
+          sb.ai = amax;
+          sb.a0 = 1;
+          sb.rho = 1;
+          sb.eta = 1;
+          sb.data.assign(amax * amax, 0.0);
+          for (size_t a = 0; a < amax; ++a) sb.data[a * amax + a] = 1.0;
+        }
+        else
+        {
+          const auto& T = active_gamma(k);
+          const int A_f = f.particles();
+          const int A_i = i.particles();
+
+          // Analytical vacuum cases (matches RME_db::get special cases 3.1-3.4).
+          if (A_f == 1 && A_i == 0)
+          {
+            sb.af = sb.ai = sb.a0 = sb.rho = sb.eta = 1;
+            sb.data.assign(1, 1.0);
+          }
+          else if (A_f == 0 && A_i == 1)
+          {
+            const double n = static_cast<double>(T.shell());
+            sb.af = sb.ai = sb.a0 = sb.rho = sb.eta = 1;
+            sb.data.assign(1, std::sqrt(2.0 * (n + 1.0) * (n + 2.0)));
+          }
+          else if (A_f == 2 && A_i == 0)
+          {
+            sb.af = sb.ai = sb.a0 = sb.rho = sb.eta = 1;
+            sb.data.assign(1, kSqrt2);
+          }
+          else if (A_f == 0 && A_i == 2)
+          {
+            sb.af = sb.ai = sb.a0 = sb.rho = sb.eta = 1;
+            sb.data.assign(1, -kSqrt2 * std::sqrt(static_cast<double>(i.dim())));
+          }
+          else if (single_cache != nullptr)
+          {
+            const auto& cached = single_cache->get(T, f, i, labels, RMEdb);
+            sb.af = cached.af;
+            sb.ai = cached.ai;
+            sb.a0 = cached.a0;
+            sb.rho = cached.rho;
+            sb.eta = cached.eta;
+            sb.data.assign(cached.data.begin(), cached.data.end());
+          }
+          else
+          {
+            auto rme = RMEdb.get(T, f, i, labels);
+            assert(!rme.empty());
+            sb.af = rme.afmax();
+            sb.ai = rme.aimax();
+            sb.a0 = rme.a0max();
+            sb.rho = rme.rhomax();
+            sb.eta = rme.etamax();
+            sb.data.assign(rme.data().begin(), rme.data().end());
+          }
+        }
+        single_ready[k] = 1;
+      }
+      return single_bufs[k];
+    };
+
+    // Leading spectator skip:
+    // Every shell s < first_active is an identity operator with identical
+    // bra/ket gammas and omegas, so the combined prefix RME across shells
+    // [0 .. first_active - 1] is identically the P x P identity matrix.
+    if (first_active == 0)
+    {
+      const auto& s0 = get_single(0);
+      auto& p0 = prefix_bufs[0];
+      p0.af = s0.af;
+      p0.ai = s0.ai;
+      p0.a0 = s0.a0;
+      p0.rho = s0.rho;
+      p0.eta = s0.eta;
+      p0.data.assign(s0.data.begin(), s0.data.end());
+    }
+    else
+    {
+      size_t P = 1;
+      for (size_t s = 0; s < first_active; ++s) P *= bra.gamma[s].alphamax();
+      for (size_t i = 0; i + 1 < first_active; ++i)
+      {
+        assert(bra.omega[i].rhomax() == ket.omega[i].rhomax());
+        assert(bra.omega[i].etamax() == ket.omega[i].etamax());
+        P *= static_cast<size_t>(bra.omega[i].rhomax()) *
+             static_cast<size_t>(bra.omega[i].etamax());
+      }
+      auto& p = prefix_bufs[first_active - 1];
+      p.af = P;
+      p.ai = P;
+      p.a0 = 1;
+      p.rho = 1;
+      p.eta = 1;
+      p.data.assign(P * P, 0.0);
+      for (size_t a = 0; a < P; ++a) p.data[a * P + a] = 1.0;
+    }
+
+    // Order surviving branches lexicographically by original Omega chain to
+    // maximize prefix sharing while writing results back to original slot out[b].
+    branch_order.resize(n_br);
+    for (size_t b = 0; b < n_br; ++b) branch_order[b] = b;
+    if (n_br > 2)
+    {
+      std::sort(branch_order.begin(), branch_order.end(),
+                [&](size_t ba, size_t bb)
+      {
+        const auto& oa = all_branches[surviving_omega_idx[ba]].first;
+        const auto& ob = all_branches[surviving_omega_idx[bb]].first;
+        for (size_t m = 0; m < oa.size(); ++m)
+        {
+          if (oa[m].u3u4() != ob[m].u3u4()) return oa[m].u3u4() < ob[m].u3u4();
+          if (oa[m].rhomax() != ob[m].rhomax()) return oa[m].rhomax() < ob[m].rhomax();
+          if (oa[m].etamax() != ob[m].etamax()) return oa[m].etamax() < ob[m].etamax();
+        }
+        return false;
+      });
+    }
+
+    const U3xU4::OmegaElements* prev_omega = nullptr;
+
+    for (size_t pos = 0; pos < n_br; ++pos)
+    {
+      const size_t b = branch_order[pos];
+      const uint32_t orig_idx = surviving_omega_idx[b];
+      const auto& cur_omega = all_branches[orig_idx].first;
+      const size_t br_off = b * n_omega;
+
+      size_t start_k = (first_active == 0) ? 1 : first_active;
+      if (prev_omega != nullptr && n_shells > 1)
+      {
+        size_t diff_m = 0;
+        while (diff_m < cur_omega.size() &&
+               cur_omega[diff_m].u3u4() == (*prev_omega)[diff_m].u3u4() &&
+               cur_omega[diff_m].rhomax() == (*prev_omega)[diff_m].rhomax() &&
+               cur_omega[diff_m].etamax() == (*prev_omega)[diff_m].etamax())
+          ++diff_m;
+
+        size_t k_reuse = first_active;
+        while (k_reuse + 1 < n_shells &&
+               static_cast<size_t>(active_prefix[k_reuse + 1]) <= diff_m + 1)
+          ++k_reuse;
+        start_k = k_reuse + 1;
+      }
+
+      for (size_t k = start_k; k < n_shells; ++k)
+      {
+        const auto& RMEsR = get_single(k);
+        const auto& RMEsL = prefix_bufs[k - 1];
+
+        const U3xU4::irrep& A =
+            (k > 1) ? ket.omega[k - 2].u3u4() : ket.gamma[0].u3u4();
+        const U3xU4::irrep& B =
+            (k > 1) ? omega_u3u4(orig_idx, k - 2) : gamma_u3u4(0);
+        const U3xU4::irrep& AB =
+            (k > 1) ? bra.omega[k - 2].u3u4() : bra.gamma[0].u3u4();
+
+        const U3xU4::irrep& C = ket.gamma[k];
+        const U3xU4::irrep& D = gamma_u3u4(k);
+        const U3xU4::irrep& CD = bra.gamma[k];
+
+        const U3xU4::irrep& AC = ket.omega[k - 1];
+        const U3xU4::irrep& BD = omega_u3u4(orig_idx, k - 1);
+        const U3xU4::irrep& ABCD = bra.omega[k - 1];
+
+        const int rhoACmax = ket.omega[k - 1].rhomax();
+        const int rhoBDmax = omega_rhomax(orig_idx, k - 1);
+        const int rhoABCDmax = bra.omega[k - 1].rhomax();
+        const int rhoABmax = static_cast<int>(RMEsL.rho);
+        const int rhoCDmax = static_cast<int>(RMEsR.rho);
+        const int rhoACBDmax = static_cast<int>(rho_acbd[br_off + (k - 1)]);
+
+        const double* u3_ptr = rme_detail::fetch_U3U9(
+            A.u3(), B.u3(), C.u3(), D.u3(), AB.u3(), CD.u3(),
+            AC.u3(), BD.u3(), ABCD.u3(), rhoACmax, rhoBDmax,
+            rhoABCDmax, rhoABmax, rhoCDmax, rhoACBDmax);
+
+        const int etaACmax = ket.omega[k - 1].etamax();
+        const int etaBDmax = omega_etamax(orig_idx, k - 1);
+        const int etaABCDmax = bra.omega[k - 1].etamax();
+        const int etaABmax = static_cast<int>(RMEsL.eta);
+        const int etaCDmax = static_cast<int>(RMEsR.eta);
+        const int etaACBDmax = static_cast<int>(eta_acbd[br_off + (k - 1)]);
+
+        const double* u4_ptr = rme_detail::fetch_U4U9(
+            A.u4(), B.u4(), C.u4(), D.u4(), AB.u4(), CD.u4(),
+            AC.u4(), BD.u4(), ABCD.u4(), etaACmax, etaBDmax,
+            etaABCDmax, etaABmax, etaCDmax, etaACBDmax);
+
+        rme_detail::contract_rme_step(
+            RMEsL, RMEsR, u3_ptr, u4_ptr,
+            static_cast<size_t>(rhoACmax), static_cast<size_t>(rhoBDmax),
+            static_cast<size_t>(rhoABCDmax), static_cast<size_t>(rhoACBDmax),
+            static_cast<size_t>(etaACmax), static_cast<size_t>(etaBDmax),
+            static_cast<size_t>(etaABCDmax), static_cast<size_t>(etaACBDmax),
+            ws, prefix_bufs[k]);
+      }
+
+      prev_omega = &cur_omega;
+
+      const auto& fin = prefix_bufs[n_shells - 1];
+      assert(fin.af == alphamax(bra.gamma, bra.omega));
+      assert(fin.ai == alphamax(ket.gamma, ket.omega));
+      assert(fin.a0 == tensor_alphamax(orig_idx));
+
+      std::vector<double> rmes_out(fin.data.size());
+      if (phase == -1)
+        for (size_t i = 0; i < fin.data.size(); ++i) rmes_out[i] = -fin.data[i];
+      else
+        std::memcpy(rmes_out.data(), fin.data.data(),
+                    fin.data.size() * sizeof(double));
+      out[b] = sam::RME(std::move(rmes_out), fin.af, fin.ai, fin.a0,
+                        fin.rho, fin.eta);
+    }
+  }
+} // namespace U3xU4

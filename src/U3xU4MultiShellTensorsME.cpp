@@ -25,6 +25,7 @@ using utils::print;
 #include <sam.h>
 
 #include <U3xU4MultiShellTensorsME_helpers.h>
+#include <U3xU4MultiShellTensorsME_wcache.h>
 
 namespace U3xU4
 {
