@@ -89,6 +89,15 @@ computed on the fly; no nuclear potentials, which need interaction files):
 - `test_twobodyoperator_expansion.cpp`: the same for the two-body parts with
   `TwoBodyOperator::expand_new()`, which runs on OpenMP threads, and both
   `expand()` (MPI reader) and `readBinary()`.
+- `test_jscheme_expansion.cpp`: J-scheme tree recoupling overlaps, on-the-fly
+  J-coupled matrix elements, exact tensor-by-tensor agreement of J-scheme
+  `expand_new()` against legacy m-scheme `expand_old()`, and incremental / MPI
+  expansion round-trips (`expand_exist`, `expand_new_MPI`, `expand_exist_MPI`).
+- `test_twobody_hermiticity.cpp`: expands `Kinetic`, `Rrel`, `CoMNumberOp`
+  (up to `maxShell = 10`) and `L.L`, `L.S` (up to `maxShell = 6`) with both
+  conjugate orientations retained, verifies the exact Hermitian conjugation
+  sign rule and `rho0 > 1` norm preservation on every conjugate pair, and
+  checks that `expand_new()` matches the `!is_upper_triangle_only()` subset.
 
 Operator matrices (`JT::Operator::matrix_CSR`):
 

@@ -182,7 +182,7 @@ namespace JT
   {
     if (!U3selection(tensor.getLastIrrep().u3())) return false;
     if (!U4selection(tensor.getLastIrrep().u4())) return false;
-    if (tensor.shift_quanta() < 0 && symmetric_) return false;
+    if (symmetric_ && tensor.is_upper_triangle_only()) return false;
     const auto u3 = tensor.getLastIrrep().u3();
 
     // Central 2-body kinematic rule: for a genuine scalar potential the terminal
@@ -374,6 +374,20 @@ namespace JT
           static_cast<double>(all_phase[iq][0]);
 
       const auto groups = group_same_shell(task.sorted_ns);
+      if (symmetric_)
+      {
+        // Fast shell-quadruple rejection matching is_upper_triangle_only():
+        // skip shift < 0, and shift == 0 with first nonzero (ads - ats) < 0,
+        // before generating single-shell tensors or coupling paths.
+        int shift_q = 0, dd = 0;
+        for (const auto& g : groups)
+        {
+          const int d = g[1] - g[2];
+          shift_q += g[0] * d;
+          if (dd == 0 && d != 0) dd = (d > 0) ? 1 : -1;
+        }
+        if (shift_q < 0 || (shift_q == 0 && dd < 0)) continue;
+      }
       task.tree = jscheme::describe_tree(groups);
 
       std::vector<U3xU4::SingleShellTensors> Gammas_lists;

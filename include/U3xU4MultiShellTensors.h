@@ -292,6 +292,34 @@ namespace U3xU4
       return res;
     }
 
+    // Sign of the first nonzero shell occupancy change (num_ads - num_ats)
+    // scanning Gammas_ in increasing shell order (+1, -1, or 0 if every shell
+    // has net change 0). Because ManyNucleonBasis orders distributions within
+    // each Nhw subspace lexicographically by occupancy vector (std::set), a
+    // shift_quanta() == 0 tensor connects bra_dist_id > ket_dist_id iff this
+    // sign is +1, bra_dist_id < ket_dist_id iff -1, and bra_dist_id ==
+    // ket_dist_id iff 0.
+    int shift_dist_dir() const
+    {
+      for (const auto& G : Gammas_)
+      {
+        const int d = G.num_ads() - G.num_ats();
+        if (d != 0) return (d > 0) ? 1 : -1;
+      }
+      return 0;
+    }
+
+    // True iff this tensor can only connect bra_dist_id < ket_dist_id in
+    // ManyNucleonBasis (either lowering Nhw, or conserving Nhw while lowering
+    // the shell-occupancy distribution lexicographically). Such tensors never
+    // contribute to the lower triangle (bra_id >= ket_id) of a symmetric
+    // matrix.
+    bool is_upper_triangle_only() const
+    {
+      const int sq = shift_quanta();
+      return sq < 0 || (sq == 0 && shift_dist_dir() < 0);
+    }
+
     // comparison:
     bool operator==(const MultiShellTensor&) const = default;
 

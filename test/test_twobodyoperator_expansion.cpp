@@ -19,7 +19,8 @@
 //
 // The run uses a temporary data directory (set by the test Makefile).
 //
-// Reference numbers were produced by this code (SAM main, Nov 2026).
+// Reference numbers were produced by this code (SAM, Dec 2026; keeping only
+// lower-triangle tensors with !is_upper_triangle_only()).
 
 #include <cmath>
 #include <filesystem>
@@ -83,8 +84,8 @@ int main(int argc, char* argv[])
   test::Suite suite;
 
   std::vector<Expected> operators = {
-    {"Kinetic", 26, 135.09204921427738},
-    {"CoMNumberOp", 16, -42.964167549885303},
+    {"Kinetic", 21, -87.13128401724714},
+    {"CoMNumberOp", 11, -20.741834226734813},
   };
 
   for (const auto& x : operators)
