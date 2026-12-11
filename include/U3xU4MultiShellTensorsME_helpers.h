@@ -259,14 +259,16 @@ namespace U3xU4
         });
     }
 
-    // sort connected pairs by (bra_irr, ket_irr)
+    // sort connected pairs by (bra_irr, ket_irr, bra_id) so consecutive pairs
+    // reuse both block-local coupling caches and the decoded bra irrep
     std::sort(connected_irreps.begin(), connected_irreps.end(),
       [&](const auto& x, const auto& y)
       {
         const auto& bx = term_bra[std::get<0>(x)]; const auto& kx = term_ket[std::get<1>(x)];
         const auto& by = term_bra[std::get<0>(y)]; const auto& ky = term_ket[std::get<1>(y)];
         if (bx != by) return bx < by;
-        return kx < ky;
+        if (kx != ky) return kx < ky;
+        return std::get<0>(x) < std::get<0>(y);
       });
 
     std::vector<uint32_t> block_id_of_ci(connected_irreps.size());
@@ -301,5 +303,83 @@ namespace U3xU4
       else res.push_back(counter++);
     }
     return res;
+  }
+
+  // Precompute active-shell bitmask and first active shell for each tensor.
+  // Used in prep (spectator-shell mismatch filter) and compute (early Pass-3
+  // rejection before calling UnifiedShareGammas::unify).
+  struct TensorShellInfo
+  {
+    std::vector<uint32_t> shell_mask;
+    std::vector<uint8_t> first_shell;
+  };
+
+  template <typename TensorType>
+  inline TensorShellInfo precompute_tensor_shell_info(
+      const std::vector<TensorType>& tensors)
+  {
+    TensorShellInfo info;
+    info.shell_mask.resize(tensors.size(), 0);
+    info.first_shell.resize(tensors.size(), 255);
+    for (size_t i = 0; i < tensors.size(); ++i)
+    {
+      const auto& gammas = tensors[i].Gammas();
+      uint32_t mask = 0;
+      for (const auto& G : gammas)
+      {
+        assert(G.shell() >= 0 && G.shell() < 32);
+        mask |= (1u << static_cast<unsigned>(G.shell()));
+      }
+      info.shell_mask[i] = mask;
+      if (!gammas.empty())
+        info.first_shell[i] = static_cast<uint8_t>(gammas[0].shell());
+    }
+    return info;
+  }
+
+  // Bitmask of HO shells where bra_gamma and ket_gamma differ (occupancy or
+  // single-shell irrep). Any tensor connecting this (bra_gamma, ket_gamma)
+  // pair must act on every shell in this mask (spectators require equality).
+  template <class GammaSpan>
+  inline uint32_t compute_diff_shell_mask(
+      const std::vector<int>& bra_dist_to_gamma, const GammaSpan& bra_gamma,
+      const std::vector<int>& ket_dist_to_gamma, const GammaSpan& ket_gamma)
+  {
+    const size_t n_shells =
+        std::max(bra_dist_to_gamma.size(), ket_dist_to_gamma.size());
+    assert(n_shells <= 32);
+    uint32_t mask = 0;
+    for (size_t n = 0; n < n_shells; ++n)
+    {
+      const int bi = (n < bra_dist_to_gamma.size()) ? bra_dist_to_gamma[n] : -1;
+      const int ki = (n < ket_dist_to_gamma.size()) ? ket_dist_to_gamma[n] : -1;
+      if (bi < 0 && ki < 0) continue;
+      if (bi < 0 || ki < 0 ||
+          bra_gamma[bi].su3 != ket_gamma[ki].su3 ||
+          bra_gamma[bi].u4 != ket_gamma[ki].u4 ||
+          bra_gamma[bi].alphamax != ket_gamma[ki].alphamax)
+        mask |= (1u << static_cast<unsigned>(n));
+    }
+    return mask;
+  }
+
+  // Maximum allowed first active shell for any tensor connecting unified
+  // (ubra, uket): at the first intermediate coupling i where ubra.omega[i] and
+  // uket.omega[i] differ in SU(3)xSU(4), active_prefix[i + 1] cannot be 0, so
+  // tensor.Gammas()[0].shell() must be <= ubra.gamma[i + 1].shell().
+  inline uint8_t compute_max_first_shell(
+      const ManyNucleonBasis::Irrep& ubra,
+      const ManyNucleonBasis::Irrep& uket)
+  {
+    const size_t n_omega = ubra.omega.size();
+    for (size_t i = 0; i < n_omega; ++i)
+    {
+      const auto& b = ubra.omega[i].u3u4();
+      const auto& k = uket.omega[i].u3u4();
+      if (b.su3() != k.su3() ||
+          b.P1() != k.P1() || b.P2() != k.P2() || b.P3() != k.P3())
+        return static_cast<uint8_t>(ubra.gamma[i + 1].shell());
+    }
+    return 255;
   }
 } // namespace U3xU4

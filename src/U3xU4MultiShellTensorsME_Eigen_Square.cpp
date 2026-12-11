@@ -58,6 +58,7 @@ namespace U3xU4
 
     // ---------------- PREPARATION PHASE --------------------------------------
     auto start = std::chrono::high_resolution_clock::now();
+    const auto tensor_shell_info = precompute_tensor_shell_info(tensors);
     std::vector<std::vector<size_t>> connected_tensors;
     std::vector<std::tuple<size_t, size_t, size_t>> connected_irreps;
 
@@ -123,6 +124,8 @@ namespace U3xU4
           if (bra_gamma_id < ket_gamma_id) continue;
 #endif
           auto ket_gamma = basis.gamma(ket_gamma_id);
+          const uint32_t diff_shell_mask = compute_diff_shell_mask(
+              bra_dist_to_gamma, bra_gamma, ket_dist_to_gamma, ket_gamma);
 
           auto single_shell_coupling = [&](const auto& G)
           {
@@ -151,7 +154,12 @@ namespace U3xU4
           std::vector<size_t> tensors2;
           tensors2.reserve(100);
           for (const auto& i : tensors1)
+          {
+            if ((tensor_shell_info.shell_mask[i] & diff_shell_mask) !=
+                diff_shell_mask)
+              continue;
             if (all_shells_coupling(tensors[i])) tensors2.push_back(i);
+          }
           if (tensors2.empty()) continue;
 
           std::vector<std::pair<size_t, size_t>> irrep_pairs;
@@ -241,6 +249,11 @@ namespace U3xU4
       U3xU4::UnifiedShareGammas uT_view;
       std::vector<sam::RME> RMEs_buf;
       std::vector<double> MEs;
+      size_t cached_bra_id = static_cast<size_t>(-1);
+      ManyNucleonBasis::Irrep bra;
+      size_t bra_amax = 0;
+      size_t bra_offset = 0;
+      size_t bra_dim = 0;
 
 #pragma omp for schedule(static)
       for (size_t ci = 0; ci < connected_irreps.size(); ++ci)
@@ -258,14 +271,18 @@ namespace U3xU4
 
         const auto& tensors2 = connected_tensors[connected_tensors_id];
 
-        const auto& bra = irreps[bra_id];
-        const size_t bra_amax = bra.alphamax();
-        const auto bra_offset = irreps.offset(bra_id);
         const auto& bra_labels = labels[bra_id];
-        const size_t bra_dim =
-            bra_labels.back()[5] + bra_labels.back()[0] * bra_labels.back()[2];
+        if (bra_id != cached_bra_id)
+        {
+          bra = irreps[bra_id];
+          bra_amax = bra.alphamax();
+          bra_offset = irreps.offset(bra_id);
+          bra_dim = bra_labels.back()[5] +
+                    bra_labels.back()[0] * bra_labels.back()[2];
+          cached_bra_id = bra_id;
+        }
 
-        const auto& ket = irreps[ket_id];
+        const auto ket = irreps[ket_id];
         const size_t ket_amax = ket.alphamax();
         const auto ket_offset = irreps.offset(ket_id);
         const auto& ket_labels = labels[ket_id];
@@ -273,6 +290,7 @@ namespace U3xU4
             ket_labels.back()[5] + ket_labels.back()[0] * ket_labels.back()[2];
 
         const auto& [ubra, uket] = iu.unify(bra, ket);
+        const uint8_t max_first_shell = compute_max_first_shell(ubra, uket);
         const auto& ket_irr = ubra.omega.empty()
                                   ? uket.gamma[0].u3u4()
                                   : uket.omega.back().u3u4();
@@ -285,7 +303,8 @@ namespace U3xU4
         MEs.assign(R * C, 0.0);
 
         accumulate_pair_tensors(
-            tensors, tensors2, ubra, uket, bra_irr, ket_irr,
+            tensors, tensors2, tensor_shell_info.first_shell, max_first_shell,
+            ubra, uket, bra_irr, ket_irr,
             label_ids[bra_id], label_ids[ket_id],
             bra_labels, bra_amax, bra_dim,
             ket_labels, ket_amax, ket_dim,

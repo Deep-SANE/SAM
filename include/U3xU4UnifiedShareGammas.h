@@ -119,8 +119,10 @@ namespace U3xU4
     const OmegaElements* single_omega = nullptr;
     size_t n_shells = 0;
     size_t first_active = 0;
+    size_t first_dep_i = 0;
+    size_t dep_stride = 0; // (n_shells - 1) - first_dep_i
 
-    // gamma_idx[s] >= 0 -> active shell tensor->Gammas()[gamma_idx[s]]
+    // gamma_idx[s] >= 0 -> active shell orig_gammas()[gamma_idx[s]]
     // gamma_idx[s] == -1 -> spectator (identity) shell
     std::vector<int16_t> gamma_idx;
     // active_prefix[s] = number of active shells in [0..s]
@@ -130,9 +132,11 @@ namespace U3xU4
     std::vector<uint32_t> surviving_omega_idx;
 
     // Precomputed u3::Rho(k_omega[i], oOmega[i], b_omega[i]) and
-    // u4::Eta(k_omega[i], oOmega[i], b_omega[i]) for every surviving branch b
-    // and coupling step i in [0, n_shells - 1), indexed as
-    //   b * (n_shells - 1) + i.
+    // u4::Eta(k_omega[i], oOmega[i], b_omega[i]) for Omega-dependent steps
+    // i in [first_dep_i, n_shells - 1), indexed as
+    //   b * dep_stride + (i - first_dep_i).
+    // Steps i < first_dep_i are identical across all branches and live in
+    // base_rho_acbd[i] / base_eta_acbd[i] without per-branch copying.
     std::vector<uint16_t> rho_acbd;
     std::vector<uint16_t> eta_acbd;
 
@@ -144,6 +148,18 @@ namespace U3xU4
 
     bool empty() const { return surviving_omega_idx.empty(); }
     size_t n_branches() const { return surviving_omega_idx.size(); }
+
+    uint16_t branch_rho_acbd(size_t b, size_t i) const
+    {
+      return (i < first_dep_i) ? base_rho_acbd[i]
+                               : rho_acbd[b * dep_stride + (i - first_dep_i)];
+    }
+
+    uint16_t branch_eta_acbd(size_t b, size_t i) const
+    {
+      return (i < first_dep_i) ? base_eta_acbd[i]
+                               : eta_acbd[b * dep_stride + (i - first_dep_i)];
+    }
 
     bool is_identity_shell(size_t s) const { return gamma_idx[s] < 0; }
 
@@ -216,13 +232,18 @@ namespace U3xU4
 
     // Unify T with an already-unified (bra, ket) irrep pair in place.
     // Returns true iff at least one coupling branch survives.
+    // Set prevalidated = true when the caller already verified particle
+    // conservation, spectator-shell equality, and single-shell Rho/Eta > 0
+    // during prep (MatrixElements_*); skips redundant Pass 1/2 checks.
     bool unify(const MultiShellTensor_ShareGammas_phys& T,
                const ManyNucleonBasis::Irrep& bra,
-               const ManyNucleonBasis::Irrep& ket);
+               const ManyNucleonBasis::Irrep& ket,
+               bool prevalidated = false);
 
     bool unify(const MultiShellTensor_phys& T,
                const ManyNucleonBasis::Irrep& bra,
-               const ManyNucleonBasis::Irrep& ket);
+               const ManyNucleonBasis::Irrep& ket,
+               bool prevalidated = false);
 
     // Compute RMEs for all surviving branches into `out` (1-to-1 with
     // surviving_omega_idx). If `single_cache` is provided, non-trivial

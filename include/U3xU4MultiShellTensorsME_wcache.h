@@ -434,6 +434,8 @@ namespace U3xU4
   inline void accumulate_pair_tensors(
       const std::vector<TensorType>& tensors,
       const std::vector<size_t>& tensors2,
+      const std::vector<uint8_t>& tensor_first_shell,
+      uint8_t max_first_shell,
       const ManyNucleonBasis::Irrep& ubra,
       const ManyNucleonBasis::Irrep& uket,
       const U3xU4::irrep& bra_irr,
@@ -456,10 +458,11 @@ namespace U3xU4
   {
     for (const auto& tensor_id : tensors2)
     {
+      if (tensor_first_shell[tensor_id] > max_first_shell) continue;
       const auto& tensor = tensors[tensor_id];
 
       ASM_TIC(_t_unify);
-      const bool ok = uT_view.unify(tensor, ubra, uket);
+      const bool ok = uT_view.unify(tensor, ubra, uket, /*prevalidated=*/true);
       ASM_TOC(unify, _t_unify);
       if (!ok) continue;
 
