@@ -30,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include <unordered_set>
 #include <vector>
 
 #include <Eigen/Dense>
@@ -110,6 +111,25 @@ namespace U3xU4
                               boost::hash<U4SU2SU2Key>>
         u4su2su2_cache;
 
+#ifdef SAM_ME_STATS
+    struct Stats
+    {
+      uint64_t w_calls = 0, w_miss = 0, w_empty = 0;
+      uint64_t lst_entries = 0, label_pairs = 0, nz_u2 = 0, nz_u3u4 = 0;
+      uint64_t acc_calls = 0, acc_flops = 0, acc_cols = 0, acc_m1 = 0;
+      uint64_t blocks = 0, pairs = 0;
+      uint64_t distinct_irr_lst = 0, distinct_irr = 0;
+      uint64_t tensors_visited = 0, unify_ok = 0, branches = 0, active = 0;
+      std::unordered_set<uint64_t> seen_irr_lst, seen_irr;
+    } stats;
+    static uint64_t pack_irr(const U3xU4::irrep& r)
+    {
+      return (uint64_t(uint8_t(r.lam())) << 56) | (uint64_t(uint8_t(r.mu())) << 48) |
+             (uint64_t(uint8_t(r.P1())) << 40) | (uint64_t(uint8_t(r.P2())) << 32) |
+             (uint64_t(uint8_t(r.P3())) << 24);
+    }
+#endif
+
     // Reusable scratch buffers for cache-miss builds and M > 1 GEMM output.
     std::vector<int32_t> col_map;
     std::vector<WActiveCol> touched_cols;
@@ -121,6 +141,11 @@ namespace U3xU4
     {
       if (blk != cur_block)
       {
+#ifdef SAM_ME_STATS
+        stats.blocks++;
+        stats.seen_irr_lst.clear();
+        stats.seen_irr.clear();
+#endif
         map.clear();
         entries.resize(1);
         cached_doubles = 0;
@@ -199,8 +224,15 @@ namespace U3xU4
         U3DB& wigU3SO3db, U4DB& wigU4SU2SU2db)
     {
       const WKey key{tensor_id, orig_idx, bra_lbl_id, ket_lbl_id};
+#ifdef SAM_ME_STATS
+      stats.w_calls++;
+#endif
       if (auto it = map.find(key); it != map.end())
         return it->second;
+#ifdef SAM_ME_STATS
+      stats.w_miss++;
+      if (stats.seen_irr.insert(pack_irr(irr)).second) stats.distinct_irr++;
+#endif
 
       const size_t K = tensor_amax * rhomax * etamax;
       const size_t pq_size = bra_dim * ket_dim;
@@ -210,6 +242,12 @@ namespace U3xU4
 
       for (const auto& [kmax, LL, zmax, SS, TT, strengths] : LLSSTTstrengths)
       {
+#ifdef SAM_ME_STATS
+        stats.lst_entries++;
+        if (stats.seen_irr_lst.insert(pack_irr(irr) | (uint64_t(uint8_t(LL)) << 16) |
+                                      (uint64_t(uint8_t(SS)) << 8) | uint64_t(uint8_t(TT))).second)
+          stats.distinct_irr_lst++;
+#endif
         const double* s_ptr = nullptr;
         if constexpr (requires { strengths->data(); })
           s_ptr = strengths->data();
@@ -240,7 +278,13 @@ namespace U3xU4
                 racah9.get({ket_LL, ket_SS, ket_JJ,
                             LL, SS, JJ_opt,
                             bra_LL, bra_SS, bra_JJ});
+#ifdef SAM_ME_STATS
+            stats.label_pairs++;
+#endif
             if (std::fabs(cgcU2) < 1e-12) continue;
+#ifdef SAM_ME_STATS
+            stats.nz_u2++;
+#endif
 
             const auto& cgcU3 = get_u3so3(wigU3SO3db,
                 ket_irr.lam(), ket_irr.mu(), ket_LL / 2,
@@ -253,6 +297,9 @@ namespace U3xU4
                 irr.P1(), irr.P2(), irr.P3(), SS, TT,
                 bra_irr.P1(), bra_irr.P2(), bra_irr.P3(), bra_SS, bra_TT);
             if (cgcU4.empty()) continue;
+#ifdef SAM_ME_STATS
+            stats.nz_u3u4++;
+#endif
 
             // Step 1: contract z -> t4[tensor_a, k, ket_z, bra_z, eta]
             const size_t t4_stride_kz = bra_zmax * etamax;
@@ -349,6 +396,9 @@ namespace U3xU4
 
       if (touched_cols.empty())
       {
+#ifdef SAM_ME_STATS
+        stats.w_empty++;
+#endif
         map.emplace(key, kEmptyWId);
         return kEmptyWId;
       }
@@ -399,6 +449,12 @@ namespace U3xU4
 
       const size_t K = W.K;
       const size_t M = bra_amax * ket_amax;
+#ifdef SAM_ME_STATS
+      stats.acc_calls++;
+      stats.acc_flops += M * K * N;
+      stats.acc_cols += N;
+      if (M == 1) stats.acc_m1++;
+#endif
       assert(fin.a0 * fin.rho * fin.eta == K);
       assert(fin.af == bra_amax && fin.ai == ket_amax);
 
@@ -595,7 +651,14 @@ namespace U3xU4
       const bool ok = uT_view.unify(tensor, ubra, uket, /*prevalidated=*/true,
                                     branch_perm);
       ASM_TOC(unify, _t_unify);
+#ifdef SAM_ME_STATS
+      w_cache.stats.tensors_visited++;
+#endif
       if (!ok) continue;
+#ifdef SAM_ME_STATS
+      w_cache.stats.unify_ok++;
+      w_cache.stats.branches += uT_view.n_branches();
+#endif
 
       // Pre-filter surviving branches against WBlockCache before computing RMEs.
       w_cache.maybe_evict();
@@ -647,6 +710,9 @@ namespace U3xU4
         }
       }
 
+#ifdef SAM_ME_STATS
+      w_cache.stats.active += uT_view.active_branches.size();
+#endif
       if (uT_view.active_branches.empty()) continue;
 
       StreamCtx sctx{&w_cache, uT_view.active_branches.data(),

@@ -426,6 +426,9 @@ namespace U3xU4
 #endif
 
           w_cache.set_block(block_id_of_ci[ci]);
+#ifdef SAM_ME_STATS
+          w_cache.stats.pairs++;
+#endif
 
           const auto& tensors2 = connected_tensors[connected_tensors_id];
 
@@ -500,6 +503,27 @@ namespace U3xU4
         }
       }
 
+#ifdef SAM_ME_STATS
+#pragma omp critical
+      {
+        const auto& t = w_cache.stats;
+        std::cerr << "[stats] thread " << omp_get_thread_num()
+                  << " blocks=" << t.blocks << " pairs=" << t.pairs
+                  << " tensors_visited=" << t.tensors_visited
+                  << " unify_ok=" << t.unify_ok << " branches=" << t.branches
+                  << " active=" << t.active
+                  << "\n[stats]   w_calls=" << t.w_calls << " w_miss=" << t.w_miss
+                  << " w_empty=" << t.w_empty
+                  << " distinct_irr(per block, summed)=" << t.distinct_irr
+                  << " lst_entries=" << t.lst_entries
+                  << " distinct_irr_lst(per block, summed)=" << t.distinct_irr_lst
+                  << "\n[stats]   label_pairs=" << t.label_pairs
+                  << " nz_u2=" << t.nz_u2 << " nz_u3u4=" << t.nz_u3u4
+                  << "\n[stats]   acc_calls=" << t.acc_calls << " acc_m1=" << t.acc_m1
+                  << " acc_cols=" << t.acc_cols << " acc_flops=" << t.acc_flops
+                  << std::endl;
+      }
+#endif
 #ifdef USE_OPENMP
       sam::finalize_thread();
     } // pragma omp parallel
