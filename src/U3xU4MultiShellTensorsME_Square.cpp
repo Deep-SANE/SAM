@@ -512,15 +512,18 @@ namespace U3xU4
                   << " tensors_visited=" << t.tensors_visited
                   << " unify_ok=" << t.unify_ok << " branches=" << t.branches
                   << " active=" << t.active
-                  << "\n[stats]   w_calls=" << t.w_calls << " w_miss=" << t.w_miss
-                  << " w_empty=" << t.w_empty
-                  << " distinct_irr(per block, summed)=" << t.distinct_irr
-                  << " lst_entries=" << t.lst_entries
-                  << " distinct_irr_lst(per block, summed)=" << t.distinct_irr_lst
+                  << "\n[stats]   comp_calls=" << t.comp_calls
+                  << " comps_built=" << t.comps_built
+                  << " comps_empty=" << t.comps_empty
+                  << " c_cols=" << t.c_cols
                   << "\n[stats]   label_pairs=" << t.label_pairs
                   << " nz_u2=" << t.nz_u2 << " nz_u3u4=" << t.nz_u3u4
-                  << "\n[stats]   acc_calls=" << t.acc_calls << " acc_m1=" << t.acc_m1
-                  << " acc_cols=" << t.acc_cols << " acc_flops=" << t.acc_flops
+                  << "\n[stats]   y_items=" << t.y_items
+                  << " y_flops=" << t.y_flops
+                  << " flush_calls=" << t.flush_calls
+                  << " flush_m1=" << t.flush_m1
+                  << " flush_cols=" << t.flush_cols
+                  << " flush_flops=" << t.flush_flops
                   << std::endl;
       }
 #endif

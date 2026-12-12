@@ -1,24 +1,39 @@
 #pragma once
 
-// Block-local pre-contracted subgroup weight cache and GEMM matrix-element
-// accumulator shared by all square and rectangular MatrixElements_* builders.
+// Block-local subgroup coupling cache and matrix-element accumulator shared by
+// all square and rectangular MatrixElements_* builders.
 //
-// Within a fixed terminal-irrep block (bra_irr, ket_irr) and fixed subgroup
-// decompositions (bra_labels, ket_labels), the subgroup-contracted weight
+// A connected (bra, ket) irrep pair receives, from every surviving coupling
+// branch of every connected tensor,
 //
-//   W[(p, q), (a0, rho, eta)] =
-//     sum_{L, S, T} cgcU2 * sum_{k, z} strengths(a0, k, z)
-//         * cgcU3(ket_k, k, bra_k, rho) * cgcU4(ket_z, z, bra_z, eta)
+//   MEs[(bra_a, ket_a), (p, q)] +=
+//     sum_{L, S, T} sum_{a0, k, z, rho, eta} R[(bra_a, ket_a), (a0, rho, eta)]
+//         * strengths_{LST}(a0, k, z) * C_{LST}[(p, q), (k, z, rho, eta)]
 //
-// depends only on (block, bra_label_id, ket_label_id, tensor_id, orig_idx) --
-// not on bra_id or ket_id. Pre-contracting W once per block removes repeated
-// cgcs/racah9/U3SO3/U4SU2SU2 lookups and collapses the 11-deep accumulation
-// loop into a single dense contraction
+// with the subgroup coupling block
 //
-//   Delta[(bra_a, ket_a), c] = R[(bra_a, ket_a), K] * W[c, K]^T
+//   C_{LST}[(p, q), (k, z, rho, eta)] =
+//     cgcU2 * cgcU3(ket_k, k, bra_k, rho) * cgcU4(ket_z, z, bra_z, eta),
+//   cgcU2 = cgcJ * cgcT * Fano,
 //
-// over active (p, q) columns c (direct dot products for the common M = 1 case
-// and zero-copy Eigen GEMM for M > 1).
+// where p = (bra label, bra_k, bra_z) and q = (ket label, ket_k, ket_z). C
+// depends only on the tensor component c = (terminal irrep irr; LL, SS, TT)
+// and on the terminal-irrep block (bra_irr, ket_irr) with its label sets --
+// not on the tensor, nor on bra_id or ket_id. So, per block, each component's
+// C is built once (WBlockCache::get_component), and per pair the RMEs are
+// first summed into a small component vector
+//
+//   Y_c[(bra_a, ket_a), (k, z, rho, eta)] =
+//     sum_{branches with component c} phase * R * strengths_c
+//
+// (WBlockCache::accumulate_y, called from the RME stream), which is
+// contracted with C_c once per component at the end of the pair:
+//
+//   MEs[(bra_a, ket_a), (p, q)] += Y_c * C_c^T
+//
+// (WBlockCache::flush_pair; direct dot products for the common M = 1 case and
+// Eigen GEMM for M > 1). Branches whose components all have vanishing C are
+// dropped before compute_RMEs_stream(), so they skip RME evaluation.
 //
 // Instantiated per thread inside #pragma omp parallel (not thread_local) so
 // memory is freed immediately on parallel-region exit and separate operator
@@ -31,6 +46,7 @@
 #include <cstdint>
 #include <type_traits>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Dense>
@@ -52,55 +68,24 @@ namespace U3xU4
     uint32_t pq; // p * ket_dim + q (direct MEs index when bra_amax == ket_amax == 1)
   };
 
-  struct WEntry
+  // subgroup coupling block C of one tensor component, over its active
+  // (p, q) columns:
+  struct CEntry
   {
-    size_t K = 0; // tensor_amax * rhomax * etamax
+    size_t kmax = 0, zmax = 0, rhomax = 0, etamax = 0;
+    size_t K = 0; // kmax * zmax * rhomax * etamax
     std::vector<WActiveCol> cols;
-    std::vector<double> data; // row-major [cols.size() x K]
-  };
-
-  struct WKey
-  {
-    uint32_t tensor_id;
-    uint32_t orig_idx;
-    uint32_t bra_lbl_id;
-    uint32_t ket_lbl_id;
-    bool operator==(const WKey&) const = default;
-  };
-
-  struct WKeyHash
-  {
-    size_t operator()(const WKey& k) const noexcept
-    {
-      uint64_t a = (uint64_t(k.tensor_id) << 32) | k.orig_idx;
-      uint64_t b = (uint64_t(k.bra_lbl_id) << 32) | k.ket_lbl_id;
-      a ^= a >> 30;
-      a *= 0xbf58476d1ce4e5b9ULL;
-      b ^= b >> 30;
-      b *= 0x94d049bb133111ebULL;
-      uint64_t h = a ^ (b + 0x9e3779b97f4a7c15ULL + (a << 6) + (a >> 2));
-      h ^= h >> 31;
-      return static_cast<size_t>(h);
-    }
+    std::vector<double> data; // row-major [cols.size() x K], K as (k, z, rho, eta)
   };
 
   struct WBlockCache
   {
-    // Map WKey -> entry index into `entries`. Index 0 is a permanent empty
-    // sentinel so empty W results are cached without storing a WEntry struct,
-    // and integer handles stay valid across map rehashes / entries growth.
-    static constexpr uint32_t kEmptyWId = 0;
-    boost::unordered_flat_map<WKey, uint32_t, WKeyHash> map;
-    std::vector<WEntry> entries{1};
     uint32_t cur_block = 0xFFFFFFFFu;
-    size_t cached_doubles = 0;
-    static constexpr size_t kMaxCachedDoubles = 4'000'000; // ~32 MB per thread cap
 
     // Block-local U3->SO(3) and U4->SU(2)xSU(2) Wigner coupling caches
     // (explicit per-thread members, zero emulated-TLS overhead, cleared on
     // block change and freed on parallel-region exit). The coefficients live
-    // in u3_vals / u4_vals and are referred to by index, so handles stay
-    // valid while the tables grow.
+    // in u3_vals / u4_vals and are referred to by index.
     using U3SO3Key = std::array<uint8_t, 9>;
     using U3SO3Val =
         decltype(u3::wigU3SO3db().get_U3SO3(0, 0, 0, 0, 0, 0, 0, 0, 0));
@@ -115,24 +100,9 @@ namespace U3xU4
     std::vector<U3SO3Val> u3_vals;
     std::vector<U4SU2SU2Val> u4_vals;
 
-    // Block-local subgroup couplings of one tensor component, i.e. one
-    // (terminal irrep, LL, SS, TT) entry of a branch's LLSSTTstrengths, between
-    // the bra and ket label sets: the label pairs whose U(2) factor
-    //   cgcU2 = cgcJ * cgcT * Fano
-    // survives, in bra-outer / ket-inner order, with handles to their U(3) and
-    // U(4) coefficients. Every tensor branch in the block that carries the
-    // same component shares the list, so the cgcs/racah9 lookups and the
-    // selection-rule zeros are paid once per component instead of once per
-    // tensor branch.
-    struct LabelPairCoeff
-    {
-      uint32_t bra_li; // index into bra_labels
-      uint32_t ket_li; // index into ket_labels
-      uint32_t u3_id;  // index into u3_vals
-      uint32_t u4_id;  // index into u4_vals
-      double cgcU2;
-    };
-
+    // Components (terminal irrep irr; LL, SS, TT) between the bra and ket
+    // label sets, numbered per block. Id 0 is a permanent sentinel for a
+    // component whose C vanishes.
     struct CompKey
     {
       uint64_t irr_lst; // bytes (lam, mu, P1, P2, P3, LL, SS, TT)
@@ -157,11 +127,9 @@ namespace U3xU4
       }
     };
 
-    // range [first, last) of comp_pairs per component
-    boost::unordered_flat_map<CompKey, std::pair<uint32_t, uint32_t>,
-                              CompKeyHash>
-        comp_map;
-    std::vector<LabelPairCoeff> comp_pairs;
+    static constexpr uint32_t kEmptyComp = 0;
+    boost::unordered_flat_map<CompKey, uint32_t, CompKeyHash> comp_map;
+    std::vector<CEntry> c_entries{1};
 
     static uint64_t pack_component(const U3xU4::irrep& irr, int LL, int SS,
                                    int TT)
@@ -175,30 +143,38 @@ namespace U3xU4
              uint64_t(uint8_t(TT));
     }
 
+    // Per-pair component vectors Y_c, stored at y_off[c] in y_buf (-1 when
+    // component c has not been touched in the current pair).
+    std::vector<double> y_buf;
+    std::vector<int64_t> y_off{-1};
+    std::vector<uint32_t> y_touched;
+
+    // Per-tensor scratch: the (component, strengths) items of every active
+    // branch; ActiveBranch::w_id indexes branch_items.
+    struct BranchItem
+    {
+      uint32_t c_id;
+      const double* strengths; // [tensor_a][k][z]
+    };
+    std::vector<BranchItem> items;
+    std::vector<std::pair<uint32_t, uint32_t>> branch_items; // [first, last)
+
 #ifdef SAM_ME_STATS
     struct Stats
     {
-      uint64_t w_calls = 0, w_miss = 0, w_empty = 0;
-      uint64_t lst_entries = 0, label_pairs = 0, nz_u2 = 0, nz_u3u4 = 0;
-      uint64_t acc_calls = 0, acc_flops = 0, acc_cols = 0, acc_m1 = 0;
       uint64_t blocks = 0, pairs = 0;
-      uint64_t distinct_irr_lst = 0, distinct_irr = 0;
       uint64_t tensors_visited = 0, unify_ok = 0, branches = 0, active = 0;
-      std::unordered_set<uint64_t> seen_irr_lst, seen_irr;
+      uint64_t comp_calls = 0, comps_built = 0, comps_empty = 0;
+      uint64_t label_pairs = 0, nz_u2 = 0, nz_u3u4 = 0, c_cols = 0;
+      uint64_t y_items = 0, y_flops = 0;
+      uint64_t flush_calls = 0, flush_m1 = 0, flush_cols = 0, flush_flops = 0;
     } stats;
-    static uint64_t pack_irr(const U3xU4::irrep& r)
-    {
-      return (uint64_t(uint8_t(r.lam())) << 56) | (uint64_t(uint8_t(r.mu())) << 48) |
-             (uint64_t(uint8_t(r.P1())) << 40) | (uint64_t(uint8_t(r.P2())) << 32) |
-             (uint64_t(uint8_t(r.P3())) << 24);
-    }
 #endif
 
-    // Reusable scratch buffers for cache-miss builds and M > 1 GEMM output.
+    // Reusable scratch buffers for component builds and M > 1 GEMM output.
     std::vector<int32_t> col_map;
     std::vector<WActiveCol> touched_cols;
-    std::vector<double> w_buf;
-    std::vector<double> t4_buf;
+    std::vector<double> c_buf;
     std::vector<double> delta_buf;
 
     void set_block(uint32_t blk)
@@ -207,18 +183,15 @@ namespace U3xU4
       {
 #ifdef SAM_ME_STATS
         stats.blocks++;
-        stats.seen_irr_lst.clear();
-        stats.seen_irr.clear();
 #endif
-        map.clear();
-        entries.resize(1);
-        cached_doubles = 0;
+        assert(y_touched.empty());
         u3so3_ids.clear();
         u4su2su2_ids.clear();
         u3_vals.clear();
         u4_vals.clear();
         comp_map.clear();
-        comp_pairs.clear();
+        c_entries.resize(1);
+        y_off.assign(1, -1);
         cur_block = blk;
       }
     }
@@ -275,14 +248,20 @@ namespace U3xU4
       return id;
     }
 
-    // Surviving label pairs of the component (irr; LL, SS, TT) in this block,
-    // as a range [first, last) of comp_pairs (built on first use).
+    // Id of the subgroup coupling block C of the tensor component
+    // (irr; LL, SS, TT) in this block (built on first use), or kEmptyComp
+    // when it vanishes. kmax and zmax are the SU(3) > SO(3) and
+    // U(4) > SU(2) x SU(2) multiplicities of (LL) and (SS, TT) in irr, and
+    // rhomax and etamax the multiplicities of ket_irr x irr -> bra_irr.
     template <class CGCs, class Racah9, class U3DB, class U4DB, class LabelsVec>
-    std::pair<uint32_t, uint32_t> component_pairs(
+    uint32_t get_component(
         const U3xU4::irrep& bra_irr, const U3xU4::irrep& ket_irr,
-        const U3xU4::irrep& irr, int LL, int SS, int TT,
+        const U3xU4::irrep& irr,
+        size_t kmax, int LL, size_t zmax, int SS, int TT,
+        size_t rhomax, size_t etamax,
         uint32_t bra_lbl_id, uint32_t ket_lbl_id,
-        const LabelsVec& bra_labels, const LabelsVec& ket_labels,
+        const LabelsVec& bra_labels, size_t bra_dim,
+        const LabelsVec& ket_labels, size_t ket_dim,
         double cgcJ,
         int ket_JJ, int JJ_opt, int bra_JJ,
         int ket_MMT, int MMT_opt, int bra_MMT,
@@ -291,23 +270,41 @@ namespace U3xU4
     {
       const CompKey key{pack_component(irr, LL, SS, TT), bra_lbl_id,
                         ket_lbl_id};
+#ifdef SAM_ME_STATS
+      stats.comp_calls++;
+#endif
       if (auto it = comp_map.find(key); it != comp_map.end())
         return it->second;
+#ifdef SAM_ME_STATS
+      stats.comps_built++;
+#endif
 
-      const uint32_t first = static_cast<uint32_t>(comp_pairs.size());
+      const size_t re = rhomax * etamax;
+      const size_t K = kmax * zmax * re;
+      const size_t pq_size = bra_dim * ket_dim;
+      if (col_map.size() < pq_size) col_map.resize(pq_size, -1);
+      touched_cols.clear();
+      c_buf.clear();
+
       for (size_t bi = 0; bi < bra_labels.size(); ++bi)
       {
         const auto& bra_label = bra_labels[bi];
+        const size_t bra_kmax = static_cast<size_t>(bra_label[0]);
         const int bra_LL = bra_label[1];
+        const size_t bra_zmax = static_cast<size_t>(bra_label[2]);
         const int bra_SS = bra_label[3];
         const int bra_TT = bra_label[4];
+        const size_t bra_off = static_cast<size_t>(bra_label[5]);
 
         for (size_t ki = 0; ki < ket_labels.size(); ++ki)
         {
           const auto& ket_label = ket_labels[ki];
+          const size_t ket_kmax = static_cast<size_t>(ket_label[0]);
           const int ket_LL = ket_label[1];
+          const size_t ket_zmax = static_cast<size_t>(ket_label[2]);
           const int ket_SS = ket_label[3];
           const int ket_TT = ket_label[4];
+          const size_t ket_off = static_cast<size_t>(ket_label[5]);
 
           const double cgcT =
               cgcs.get({ket_TT, TT, bra_TT, ket_MMT, MMT_opt, bra_MMT});
@@ -339,103 +336,10 @@ namespace U3xU4
           stats.nz_u3u4++;
 #endif
 
-          comp_pairs.push_back({static_cast<uint32_t>(bi),
-                                static_cast<uint32_t>(ki), u3_id, u4_id,
-                                cgcU2});
-        }
-      }
-
-      const std::pair<uint32_t, uint32_t> range{
-          first, static_cast<uint32_t>(comp_pairs.size())};
-      comp_map.emplace(key, range);
-      return range;
-    }
-
-    // Evict between tensors (never mid-tensor) so entry IDs collected during
-    // a tensor's branch pre-filter remain valid through compute_RMEs_stream().
-    void maybe_evict()
-    {
-      if (cached_doubles > kMaxCachedDoubles)
-      {
-        map.clear();
-        entries.resize(1);
-        cached_doubles = 0;
-      }
-    }
-
-    const WEntry& entry(uint32_t id) const { return entries[id]; }
-
-    template <class CGCs, class Racah9, class U3DB, class U4DB, class LabelsVec,
-              class StrengthsList>
-    uint32_t get_or_build_id(
-        uint32_t tensor_id, uint32_t orig_idx,
-        uint32_t bra_lbl_id, uint32_t ket_lbl_id,
-        const U3xU4::irrep& bra_irr, const U3xU4::irrep& ket_irr,
-        const U3xU4::irrep& irr,
-        const LabelsVec& bra_labels, size_t bra_dim,
-        const LabelsVec& ket_labels, size_t ket_dim,
-        size_t tensor_amax, size_t rhomax, size_t etamax,
-        const StrengthsList& LLSSTTstrengths,
-        double cgcJ,
-        int ket_JJ, int JJ_opt, int bra_JJ,
-        int ket_MMT, int MMT_opt, int bra_MMT,
-        CGCs& cgcs, Racah9& racah9,
-        U3DB& wigU3SO3db, U4DB& wigU4SU2SU2db)
-    {
-      const WKey key{tensor_id, orig_idx, bra_lbl_id, ket_lbl_id};
-#ifdef SAM_ME_STATS
-      stats.w_calls++;
-#endif
-      if (auto it = map.find(key); it != map.end())
-        return it->second;
-#ifdef SAM_ME_STATS
-      stats.w_miss++;
-      if (stats.seen_irr.insert(pack_irr(irr)).second) stats.distinct_irr++;
-#endif
-
-      const size_t K = tensor_amax * rhomax * etamax;
-      const size_t pq_size = bra_dim * ket_dim;
-      if (col_map.size() < pq_size) col_map.assign(pq_size, -1);
-      touched_cols.clear();
-      w_buf.clear();
-
-      for (const auto& [kmax, LL, zmax, SS, TT, strengths] : LLSSTTstrengths)
-      {
-#ifdef SAM_ME_STATS
-        stats.lst_entries++;
-        if (stats.seen_irr_lst.insert(pack_irr(irr) | (uint64_t(uint8_t(LL)) << 16) |
-                                      (uint64_t(uint8_t(SS)) << 8) | uint64_t(uint8_t(TT))).second)
-          stats.distinct_irr_lst++;
-#endif
-        const double* s_ptr = nullptr;
-        if constexpr (requires { strengths->data(); })
-          s_ptr = strengths->data();
-        else
-          s_ptr = strengths.data();
-
-        const auto [first, last] = component_pairs(
-            bra_irr, ket_irr, irr, LL, SS, TT, bra_lbl_id, ket_lbl_id,
-            bra_labels, ket_labels, cgcJ, ket_JJ, JJ_opt, bra_JJ,
-            ket_MMT, MMT_opt, bra_MMT,
-            cgcs, racah9, wigU3SO3db, wigU4SU2SU2db);
-
-        for (uint32_t c = first; c < last; ++c)
-        {
-          const LabelPairCoeff& lp = comp_pairs[c];
-          const auto& bra_label = bra_labels[lp.bra_li];
-          const size_t bra_kmax = static_cast<size_t>(bra_label[0]);
-          const size_t bra_zmax = static_cast<size_t>(bra_label[2]);
-          const size_t bra_off = static_cast<size_t>(bra_label[5]);
-          const auto& ket_label = ket_labels[lp.ket_li];
-          const size_t ket_kmax = static_cast<size_t>(ket_label[0]);
-          const size_t ket_zmax = static_cast<size_t>(ket_label[2]);
-          const size_t ket_off = static_cast<size_t>(ket_label[5]);
-          const double cgcU2 = lp.cgcU2;
-
           // cgcU3(ket_k, k, bra_k, rho) and cgcU4(ket_z, z, bra_z, eta),
           // row-major:
-          const auto& U3 = u3_vals[lp.u3_id];
-          const auto& U4 = u4_vals[lp.u4_id];
+          const auto& U3 = u3_vals[u3_id];
+          const auto& U4 = u4_vals[u4_id];
           assert(U3.kappaAmax() == ket_kmax && U3.kappaBmax() == kmax &&
                  U3.kappaCmax() == bra_kmax && U3.rhomax() == rhomax);
           assert(U4.zetaAmax() == ket_zmax && U4.zetaBmax() == zmax &&
@@ -444,58 +348,21 @@ namespace U3xU4
           const double* c4_ptr = U4.data().data();
           const size_t c3_s_bk = rhomax;
           const size_t c3_s_k = bra_kmax * c3_s_bk;
-          const size_t c3_s_kk = static_cast<size_t>(kmax) * c3_s_k;
+          const size_t c3_s_kk = kmax * c3_s_k;
           const size_t c4_s_bz = etamax;
           const size_t c4_s_z = bra_zmax * c4_s_bz;
-          const size_t c4_s_kz = static_cast<size_t>(zmax) * c4_s_z;
+          const size_t c4_s_kz = zmax * c4_s_z;
 
-          // Step 1: contract z -> t4[tensor_a, k, ket_z, bra_z, eta]
-          const size_t t4_stride_kz = bra_zmax * etamax;
-          const size_t t4_stride_ak = ket_zmax * t4_stride_kz;
-          const size_t ak_max = tensor_amax * static_cast<size_t>(kmax);
-          const size_t t4_need = ak_max * t4_stride_ak;
-          if (t4_buf.size() < t4_need) t4_buf.resize(t4_need);
-
-          for (size_t tensor_a = 0; tensor_a < tensor_amax; ++tensor_a)
-          {
-            for (size_t k = 0; k < static_cast<size_t>(kmax); ++k)
-            {
-              const size_t ak = tensor_a * static_cast<size_t>(kmax) + k;
-              const double* s_ak = s_ptr + ak * static_cast<size_t>(zmax);
-              double* t4_ak = t4_buf.data() + ak * t4_stride_ak;
-
-              for (size_t ket_z = 0; ket_z < ket_zmax; ++ket_z)
-              {
-                for (size_t bra_z = 0; bra_z < bra_zmax; ++bra_z)
-                {
-                  double* t4_row =
-                      t4_ak + ket_z * t4_stride_kz + bra_z * etamax;
-                  for (size_t eta = 0; eta < etamax; ++eta) t4_row[eta] = 0.0;
-                  for (size_t z = 0; z < static_cast<size_t>(zmax); ++z)
-                  {
-                    const double sc = cgcU2 * s_ak[z];
-                    if (sc == 0.0) continue;
-                    const double* c4_row = c4_ptr + ket_z * c4_s_kz +
-                                           z * c4_s_z + bra_z * c4_s_bz;
-                    for (size_t eta = 0; eta < etamax; ++eta)
-                      t4_row[eta] += sc * c4_row[eta];
-                  }
-                }
-              }
-            }
-          }
-
-          // Step 2: contract k with cgcU3 -> w_buf[col, (tensor_a, rho, eta)]
           for (size_t bra_k = 0; bra_k < bra_kmax; ++bra_k)
           {
             for (size_t ket_k = 0; ket_k < ket_kmax; ++ket_k)
             {
-              // cgcU3(ket_k, k, bra_k, rho) = c3_kb[k * c3_s_k + rho]
-              const double* c3_kb = c3_ptr + ket_k * c3_s_kk + bra_k * c3_s_bk;
+              // cgcU3(ket_k, k, bra_k, rho) = c3[k * c3_s_k + rho]
+              const double* c3 = c3_ptr + ket_k * c3_s_kk + bra_k * c3_s_bk;
               bool any_c3 = false;
-              for (size_t k = 0; k < static_cast<size_t>(kmax) && !any_c3; ++k)
+              for (size_t k = 0; k < kmax && !any_c3; ++k)
                 for (size_t rho = 0; rho < rhomax; ++rho)
-                  if (c3_kb[k * c3_s_k + rho] != 0.0) { any_c3 = true; break; }
+                  if (c3[k * c3_s_k + rho] != 0.0) { any_c3 = true; break; }
               if (!any_c3) continue;
 
               for (size_t bra_z = 0; bra_z < bra_zmax; ++bra_z)
@@ -508,33 +375,28 @@ namespace U3xU4
                       static_cast<uint32_t>(ket_off + ket_k * ket_zmax + ket_z);
                   const uint32_t pq = p * static_cast<uint32_t>(ket_dim) + q;
 
-                  int32_t col = col_map[pq];
-                  if (col < 0)
-                  {
-                    col = static_cast<int32_t>(touched_cols.size());
-                    col_map[pq] = col;
-                    touched_cols.push_back({p, q, pq});
-                    w_buf.resize(w_buf.size() + K, 0.0);
-                  }
-                  double* dst = w_buf.data() + static_cast<size_t>(col) * K;
+                  // (p, q) fixes the label pair, so the column is new here
+                  assert(col_map[pq] < 0);
+                  col_map[pq] = static_cast<int32_t>(touched_cols.size());
+                  touched_cols.push_back({p, q, pq});
+                  const size_t base = c_buf.size();
+                  c_buf.resize(base + K, 0.0);
+                  double* dst = c_buf.data() + base;
 
-                  for (size_t k = 0; k < static_cast<size_t>(kmax); ++k)
+                  for (size_t k = 0; k < kmax; ++k)
                   {
-                    for (size_t rho = 0; rho < rhomax; ++rho)
+                    for (size_t z = 0; z < zmax; ++z)
                     {
-                      const double c3 = c3_kb[k * c3_s_k + rho];
-                      if (c3 == 0.0) continue;
-                      for (size_t tensor_a = 0; tensor_a < tensor_amax; ++tensor_a)
+                      // cgcU4(ket_z, z, bra_z, eta) = c4[eta]
+                      const double* c4 = c4_ptr + ket_z * c4_s_kz +
+                                         z * c4_s_z + bra_z * c4_s_bz;
+                      double* d_kz = dst + (k * zmax + z) * re;
+                      for (size_t rho = 0; rho < rhomax; ++rho)
                       {
-                        const size_t ak =
-                            tensor_a * static_cast<size_t>(kmax) + k;
-                        const double* t4_row =
-                            t4_buf.data() + ak * t4_stride_ak +
-                            ket_z * t4_stride_kz + bra_z * etamax;
-                        double* d_row =
-                            dst + (tensor_a * rhomax + rho) * etamax;
+                        const double c23 = cgcU2 * c3[k * c3_s_k + rho];
+                        if (c23 == 0.0) continue;
                         for (size_t eta = 0; eta < etamax; ++eta)
-                          d_row[eta] += c3 * t4_row[eta];
+                          d_kz[rho * etamax + eta] = c23 * c4[eta];
                       }
                     }
                   }
@@ -545,28 +407,22 @@ namespace U3xU4
         }
       }
 
-      if (touched_cols.empty())
-      {
-#ifdef SAM_ME_STATS
-        stats.w_empty++;
-#endif
-        map.emplace(key, kEmptyWId);
-        return kEmptyWId;
-      }
-
-      // Compact non-zero active columns into WEntry and reset touched col_map slots.
-      WEntry entry;
+      // Compact non-zero active columns into a CEntry and reset col_map.
+      CEntry entry;
+      entry.kmax = kmax;
+      entry.zmax = zmax;
+      entry.rhomax = rhomax;
+      entry.etamax = etamax;
       entry.K = K;
       entry.cols.reserve(touched_cols.size());
       entry.data.reserve(touched_cols.size() * K);
-
       for (size_t c = 0; c < touched_cols.size(); ++c)
       {
         col_map[touched_cols[c].pq] = -1;
-        const double* src = w_buf.data() + c * K;
+        const double* src = c_buf.data() + c * K;
         bool nonzero = false;
-        for (size_t k = 0; k < K; ++k)
-          if (src[k] != 0.0) { nonzero = true; break; }
+        for (size_t i = 0; i < K; ++i)
+          if (src[i] != 0.0) { nonzero = true; break; }
         if (nonzero)
         {
           entry.cols.push_back(touched_cols[c]);
@@ -574,73 +430,149 @@ namespace U3xU4
         }
       }
 
-      if (entry.cols.empty())
+      uint32_t id = kEmptyComp;
+      if (!entry.cols.empty())
       {
-        map.emplace(key, kEmptyWId);
-        return kEmptyWId;
+#ifdef SAM_ME_STATS
+        stats.c_cols += entry.cols.size();
+#endif
+        id = static_cast<uint32_t>(c_entries.size());
+        c_entries.push_back(std::move(entry));
+        y_off.push_back(-1);
       }
-
-      cached_doubles += entry.data.size();
-      const uint32_t id = static_cast<uint32_t>(entries.size());
-      entries.push_back(std::move(entry));
-      map.emplace(key, id);
+#ifdef SAM_ME_STATS
+      else
+        stats.comps_empty++;
+#endif
+      comp_map.emplace(key, id);
       return id;
     }
 
-    // Accumulate MEs += phase * R * W^T directly from a streaming RmeStepBuf
-    // (row-major [(bra_amax * ket_amax) x K]) with zero copy or negation buffer.
-    inline void accumulate_buf(const RmeStepBuf& fin, int8_t phase,
-                               const WEntry& W,
-                               size_t bra_amax, size_t bra_dim,
-                               size_t ket_amax, size_t ket_dim,
-                               double* MEs)
+    // Y_c += phase * R * strengths_c for one branch, from a streaming
+    // RmeStepBuf R (row-major [(bra_a, ket_a) x (a0, rho, eta)]) and the
+    // branch strengths of component c (row-major [a0 x (k, z)]).
+    inline void accumulate_y(const RmeStepBuf& fin, int8_t phase,
+                             uint32_t c_id, const double* strengths)
     {
-      const size_t N = W.cols.size();
+      const CEntry& C = c_entries[c_id];
+      assert(fin.rho == C.rhomax && fin.eta == C.etamax);
+      const size_t M = fin.af * fin.ai;
+      const size_t a0max = fin.a0;
+      const size_t re = C.rhomax * C.etamax;
+      const size_t kz = C.kmax * C.zmax;
+      const size_t Kr = a0max * re;
+      const size_t Kc = C.K;
+
+      if (y_off[c_id] < 0)
+      {
+        y_off[c_id] = static_cast<int64_t>(y_buf.size());
+        y_buf.resize(y_buf.size() + M * Kc, 0.0);
+        y_touched.push_back(c_id);
+      }
+      double* Y = y_buf.data() + y_off[c_id];
+      const double* R = fin.data.data();
+      const double sgn = static_cast<double>(phase);
+#ifdef SAM_ME_STATS
+      stats.y_items++;
+      stats.y_flops += M * a0max * kz * re;
+#endif
+
+      if (re == 1)
+      {
+        // Y[m, kz] += sgn * sum_a0 R[m, a0] * strengths[a0, kz]
+        for (size_t m = 0; m < M; ++m)
+        {
+          double* y = Y + m * Kc;
+          for (size_t a0 = 0; a0 < a0max; ++a0)
+          {
+            const double r = sgn * R[m * Kr + a0];
+            if (r == 0.0) continue;
+            const double* s = strengths + a0 * kz;
+            for (size_t j = 0; j < kz; ++j) y[j] += r * s[j];
+          }
+        }
+        return;
+      }
+
+      for (size_t m = 0; m < M; ++m)
+      {
+        for (size_t a0 = 0; a0 < a0max; ++a0)
+        {
+          const double* r = R + m * Kr + a0 * re;
+          const double* s = strengths + a0 * kz;
+          for (size_t j = 0; j < kz; ++j)
+          {
+            const double sc = sgn * s[j];
+            if (sc == 0.0) continue;
+            double* y = Y + m * Kc + j * re;
+            for (size_t t = 0; t < re; ++t) y[t] += sc * r[t];
+          }
+        }
+      }
+    }
+
+    // MEs += Y_c * C_c^T for every component touched in the pair, then reset
+    // the per-pair component vectors.
+    inline void flush_pair(size_t bra_amax, size_t bra_dim,
+                           size_t ket_amax, size_t ket_dim, double* MEs)
+    {
+      for (const uint32_t c_id : y_touched)
+      {
+        const CEntry& C = c_entries[c_id];
+        accumulate_block(y_buf.data() + y_off[c_id], C.K, C.cols.data(),
+                         C.data.data(), C.cols.size(), bra_amax, bra_dim,
+                         ket_amax, ket_dim, MEs);
+        y_off[c_id] = -1;
+      }
+      y_touched.clear();
+      y_buf.clear();
+    }
+
+    // MEs += R * W^T over the active columns of W, with R row-major
+    // [(bra_amax * ket_amax) x K] and W row-major [N x K].
+    inline void accumulate_block(const double* r_ptr, size_t K,
+                                 const WActiveCol* cols, const double* w_ptr,
+                                 size_t N,
+                                 size_t bra_amax, size_t bra_dim,
+                                 size_t ket_amax, size_t ket_dim,
+                                 double* MEs)
+    {
       if (N == 0) return;
 
-      const size_t K = W.K;
       const size_t M = bra_amax * ket_amax;
 #ifdef SAM_ME_STATS
-      stats.acc_calls++;
-      stats.acc_flops += M * K * N;
-      stats.acc_cols += N;
-      if (M == 1) stats.acc_m1++;
+      stats.flush_calls++;
+      stats.flush_flops += M * K * N;
+      stats.flush_cols += N;
+      if (M == 1) stats.flush_m1++;
 #endif
-      assert(fin.a0 * fin.rho * fin.eta == K);
-      assert(fin.af == bra_amax && fin.ai == ket_amax);
-
-      const double* r_ptr = fin.data.data();
-      const double* w_ptr = W.data.data();
-      const WActiveCol* cols = W.cols.data();
-      const double sgn = static_cast<double>(phase);
 
       // Common fast path (~99% of calls): bra_amax == ket_amax == 1.
       if (M == 1)
       {
         if (K == 1)
         {
-          const double r0 = sgn * r_ptr[0];
+          const double r0 = r_ptr[0];
           for (size_t c = 0; c < N; ++c)
             MEs[cols[c].pq] += r0 * w_ptr[c];
         }
         else if (K == 2)
         {
-          const double r0 = sgn * r_ptr[0], r1 = sgn * r_ptr[1];
+          const double r0 = r_ptr[0], r1 = r_ptr[1];
           for (size_t c = 0; c < N; ++c)
             MEs[cols[c].pq] += r0 * w_ptr[2 * c] + r1 * w_ptr[2 * c + 1];
         }
         else if (K == 3)
         {
-          const double r0 = sgn * r_ptr[0], r1 = sgn * r_ptr[1],
-                       r2 = sgn * r_ptr[2];
+          const double r0 = r_ptr[0], r1 = r_ptr[1], r2 = r_ptr[2];
           for (size_t c = 0; c < N; ++c)
             MEs[cols[c].pq] += r0 * w_ptr[3 * c] + r1 * w_ptr[3 * c + 1] +
                                r2 * w_ptr[3 * c + 2];
         }
         else if (K == 4)
         {
-          const double r0 = sgn * r_ptr[0], r1 = sgn * r_ptr[1],
-                       r2 = sgn * r_ptr[2], r3 = sgn * r_ptr[3];
+          const double r0 = r_ptr[0], r1 = r_ptr[1], r2 = r_ptr[2],
+                       r3 = r_ptr[3];
           for (size_t c = 0; c < N; ++c)
             MEs[cols[c].pq] += r0 * w_ptr[4 * c] + r1 * w_ptr[4 * c + 1] +
                                r2 * w_ptr[4 * c + 2] + r3 * w_ptr[4 * c + 3];
@@ -652,7 +584,7 @@ namespace U3xU4
             const double* wc = w_ptr + c * K;
             double s = 0.0;
             for (size_t k = 0; k < K; ++k) s += r_ptr[k] * wc[k];
-            MEs[cols[c].pq] += sgn * s;
+            MEs[cols[c].pq] += s;
           }
         }
         return;
@@ -688,41 +620,23 @@ namespace U3xU4
       }
 
       const size_t C = ket_amax * ket_dim;
-      if (phase > 0)
+      for (size_t bra_a = 0; bra_a < bra_amax; ++bra_a)
       {
-        for (size_t bra_a = 0; bra_a < bra_amax; ++bra_a)
+        const size_t i_base = bra_a * bra_dim;
+        for (size_t ket_a = 0; ket_a < ket_amax; ++ket_a)
         {
-          const size_t i_base = bra_a * bra_dim;
-          for (size_t ket_a = 0; ket_a < ket_amax; ++ket_a)
-          {
-            const size_t j_base = ket_a * ket_dim;
-            const double* d_row =
-                delta_buf.data() + (bra_a * ket_amax + ket_a) * N;
-            for (size_t c = 0; c < N; ++c)
-              MEs[(i_base + cols[c].p) * C + (j_base + cols[c].q)] += d_row[c];
-          }
-        }
-      }
-      else
-      {
-        for (size_t bra_a = 0; bra_a < bra_amax; ++bra_a)
-        {
-          const size_t i_base = bra_a * bra_dim;
-          for (size_t ket_a = 0; ket_a < ket_amax; ++ket_a)
-          {
-            const size_t j_base = ket_a * ket_dim;
-            const double* d_row =
-                delta_buf.data() + (bra_a * ket_amax + ket_a) * N;
-            for (size_t c = 0; c < N; ++c)
-              MEs[(i_base + cols[c].p) * C + (j_base + cols[c].q)] -= d_row[c];
-          }
+          const size_t j_base = ket_a * ket_dim;
+          const double* d_row =
+              delta_buf.data() + (bra_a * ket_amax + ket_a) * N;
+          for (size_t c = 0; c < N; ++c)
+            MEs[(i_base + cols[c].p) * C + (j_base + cols[c].q)] += d_row[c];
         }
       }
     }
   };
 
   // Deduplicate basis.decomposition() tables into compact uint32_t IDs so the
-  // block-local W cache key stays exact even under per-hw SS/TT truncations.
+  // block-local component key stays exact even under per-hw SS/TT truncations.
   inline std::vector<uint32_t>
   make_label_ids(const std::vector<std::vector<std::array<int, 6>>>& lbls)
   {
@@ -740,10 +654,10 @@ namespace U3xU4
   // Accumulate all connected tensors for one (bra, ket) irrep pair into the
   // flat row-major block MEs[(bra_amax * bra_dim) x (ket_amax * ket_dim)]
   // using zero-copy UnifiedShareGammas, per-thread SingleRmeThreadCache, and
-  // block-local WBlockCache (direct dot product for M = 1, Eigen GEMM for
-  // M > 1). Pre-filters surviving branches through WBlockCache BEFORE running
-  // compute_RMEs_stream() so branches with vanishing subgroup weight skip RME
-  // evaluation entirely.
+  // the block-local WBlockCache: each surviving branch is mapped to its
+  // tensor components before compute_RMEs_stream() (branches whose components
+  // all vanish skip RME evaluation), the RME stream sums the branches into
+  // the component vectors Y_c, and Y_c * C_c^T is added to MEs at the end.
   template <typename TensorType, class LabelsVec,
             class CGCs, class Racah9, class U3DB, class U4DB>
   inline void accumulate_pair_tensors(
@@ -775,20 +689,20 @@ namespace U3xU4
     {
       WBlockCache* w_cache;
       const ActiveBranch* active;
-      size_t bra_amax, bra_dim, ket_amax, ket_dim;
-      double* MEs;
     };
 
     auto on_branch = [](void* raw, size_t active_idx,
                         const RmeStepBuf& fin, int8_t phase)
     {
       auto* ctx = static_cast<StreamCtx*>(raw);
-      ctx->w_cache->accumulate_buf(
-          fin, phase, ctx->w_cache->entry(ctx->active[active_idx].w_id),
-          ctx->bra_amax, ctx->bra_dim, ctx->ket_amax, ctx->ket_dim, ctx->MEs);
+      WBlockCache& wc = *ctx->w_cache;
+      const auto [first, last] = wc.branch_items[ctx->active[active_idx].w_id];
+      for (uint32_t it = first; it < last; ++it)
+        wc.accumulate_y(fin, phase, wc.items[it].c_id, wc.items[it].strengths);
     };
 
     const size_t n_omega = ubra.omega.size();
+    assert(w_cache.y_touched.empty());
 
     for (const auto& tensor_id : tensors2)
     {
@@ -811,9 +725,11 @@ namespace U3xU4
       w_cache.stats.branches += uT_view.n_branches();
 #endif
 
-      // Pre-filter surviving branches against WBlockCache before computing RMEs.
-      w_cache.maybe_evict();
+      // Map surviving branches to their non-vanishing components before
+      // computing RMEs.
       uT_view.active_branches.clear();
+      w_cache.items.clear();
+      w_cache.branch_items.clear();
       {
 #ifdef TIME_ASSEMBLY
         AsmScope _sw(g_asm_prof[ASM_TID].work);
@@ -823,8 +739,6 @@ namespace U3xU4
         {
           const uint32_t orig_idx = uT_view.surviving_omega_idx[b];
           const auto& irr = uT_view.terminal_irrep(orig_idx);
-          const size_t tensor_amax =
-              tensor_shell_info.branch_amax[branch_base + orig_idx];
           const size_t rhomax =
               (n_omega > 0)
                   ? static_cast<size_t>(uT_view.branch_rho_acbd(b, n_omega - 1))
@@ -845,29 +759,44 @@ namespace U3xU4
               return tensor.LLSSTTstrengths();
           }();
 
-          const uint32_t w_id = w_cache.get_or_build_id(
-              static_cast<uint32_t>(tensor_id), orig_idx,
-              bra_lbl_id, ket_lbl_id,
-              bra_irr, ket_irr, irr,
-              bra_labels, bra_dim, ket_labels, ket_dim,
-              tensor_amax, rhomax, etamax, LLSSTTstrengths,
-              cgcJ, ket_JJ, JJ_opt, bra_JJ,
-              ket_MMT, MMT_opt, bra_MMT,
-              cgcs, racah9, wigU3SO3db, wigU4SU2SU2db);
+          const uint32_t first = static_cast<uint32_t>(w_cache.items.size());
+          for (const auto& [kmax, LL, zmax, SS, TT, strengths] :
+               LLSSTTstrengths)
+          {
+            const uint32_t c_id = w_cache.get_component(
+                bra_irr, ket_irr, irr,
+                static_cast<size_t>(kmax), LL, static_cast<size_t>(zmax),
+                SS, TT, rhomax, etamax, bra_lbl_id, ket_lbl_id,
+                bra_labels, bra_dim, ket_labels, ket_dim,
+                cgcJ, ket_JJ, JJ_opt, bra_JJ, ket_MMT, MMT_opt, bra_MMT,
+                cgcs, racah9, wigU3SO3db, wigU4SU2SU2db);
+            if (c_id == WBlockCache::kEmptyComp) continue;
 
-          if (w_id != WBlockCache::kEmptyWId)
+            const double* s_ptr = nullptr;
+            if constexpr (requires { strengths->data(); })
+              s_ptr = strengths->data();
+            else
+              s_ptr = strengths.data();
+            w_cache.items.push_back({c_id, s_ptr});
+          }
+
+          const uint32_t last = static_cast<uint32_t>(w_cache.items.size());
+          if (last > first)
+          {
             uT_view.active_branches.push_back(
-                {static_cast<uint32_t>(b), w_id});
+                {static_cast<uint32_t>(b),
+                 static_cast<uint32_t>(w_cache.branch_items.size())});
+            w_cache.branch_items.emplace_back(first, last);
+          }
         }
       }
-
 #ifdef SAM_ME_STATS
       w_cache.stats.active += uT_view.active_branches.size();
 #endif
+
       if (uT_view.active_branches.empty()) continue;
 
-      StreamCtx sctx{&w_cache, uT_view.active_branches.data(),
-                     bra_amax, bra_dim, ket_amax, ket_dim, MEs};
+      StreamCtx sctx{&w_cache, uT_view.active_branches.data()};
 
       ASM_TIC(_t_rme);
       uT_view.compute_RMEs_stream(ubra, uket, gelfand_labels, RMEdb,
@@ -877,5 +806,7 @@ namespace U3xU4
                                   &rme_scratch);
       ASM_TOC(rme, _t_rme);
     }
+
+    w_cache.flush_pair(bra_amax, bra_dim, ket_amax, ket_dim, MEs);
   }
 } // namespace U3xU4
