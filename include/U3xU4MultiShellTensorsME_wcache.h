@@ -20,20 +20,30 @@
 // depends only on the tensor component c = (terminal irrep irr; LL, SS, TT)
 // and on the terminal-irrep block (bra_irr, ket_irr) with its label sets --
 // not on the tensor, nor on bra_id or ket_id. So, per block, each component's
-// C is built once (WBlockCache::get_component), and per pair the RMEs are
-// first summed into a small component vector
+// C is built once (WBlockCache::get_component).
 //
-//   Y_c[(bra_a, ket_a), (k, z, rho, eta)] =
-//     sum_{branches with component c} phase * R * strengths_c
+// Depending on the pair's subgroup block size pq_size = bra_dim * ket_dim,
+// accumulate_pair_tensors() chooses the cheaper contraction path:
 //
-// (WBlockCache::accumulate_y, called from the RME stream), which is
-// contracted with C_c once per component at the end of the pair:
+//   1. Small-column path (pq_size <= kDirectWMaxPQ, e.g. J=0 or T-truncated
+//      blocks where active columns per branch are ~1-8): fold each branch's
+//      strengths directly with its cached C_c entries into a compact flat-pool
+//      W[(p, q), (a0, rho, eta)] cached per (tensor_id, orig_idx, bra_lbl_id,
+//      ket_lbl_id), and stream MEs += phase * R * W^T directly in one call.
 //
-//   MEs[(bra_a, ket_a), (p, q)] += Y_c * C_c^T
+//   2. Large-column path (pq_size > kDirectWMaxPQ, where folding per-branch W
+//      would redo large column loops): cache each branch's surviving component
+//      list (c_id, strengths) once per block in branch_map, accumulate RMEs
+//      into per-pair component vectors
 //
-// (WBlockCache::flush_pair; direct dot products for the common M = 1 case and
-// Eigen GEMM for M > 1). Branches whose components all have vanishing C are
-// dropped before compute_RMEs_stream(), so they skip RME evaluation.
+//        Y_c[(bra_a, ket_a), (k, z, rho, eta)] += phase * R * strengths_c
+//
+//      (WBlockCache::accumulate_y), and contract MEs += Y_c * C_c^T once per
+//      component at the end of the pair (WBlockCache::flush_pair).
+//
+// Both paths share accumulate_block() (direct dot products for M = 1, Eigen
+// GEMM for M > 1), and branches whose components all vanish skip RME
+// evaluation.
 //
 // Instantiated per thread inside #pragma omp parallel (not thread_local) so
 // memory is freed immediately on parallel-region exit and separate operator
@@ -77,6 +87,17 @@ namespace U3xU4
     std::vector<WActiveCol> cols;
     // row-major [cols.size() x K], K ordered as (k, z, rho, eta):
     std::vector<double> data;
+  };
+
+  // Pre-folded branch weight W[(p, q), (a0, rho, eta)] for small-column pairs
+  // (bra_dim * ket_dim <= kDirectWMaxPQ), built from CEntry into flat
+  // block-local pools (zero per-entry heap allocations).
+  struct WEntry
+  {
+    uint32_t col_off = 0;
+    uint32_t col_cnt = 0;
+    uint32_t data_off = 0;
+    uint32_t K = 0; // tensor_amax * rhomax * etamax
   };
 
   struct WBlockCache
@@ -150,15 +171,59 @@ namespace U3xU4
     std::vector<int64_t> y_off{-1};
     std::vector<uint32_t> y_touched;
 
-    // Per-tensor scratch: the (component, strengths) items of every active
-    // branch; ActiveBranch::w_id indexes branch_items.
+    // Per-block branch cache key: fixes both the surviving component list
+    // (large-pq Y_c path) and the folded W entry (small-pq direct-W path).
+    struct WKey
+    {
+      uint32_t tensor_id;
+      uint32_t orig_idx;
+      uint32_t bra_lbl_id;
+      uint32_t ket_lbl_id;
+      bool operator==(const WKey&) const = default;
+    };
+
+    struct WKeyHash
+    {
+      size_t operator()(const WKey& k) const noexcept
+      {
+        uint64_t a = (uint64_t(k.tensor_id) << 32) | k.orig_idx;
+        uint64_t b = (uint64_t(k.bra_lbl_id) << 32) | k.ket_lbl_id;
+        a ^= a >> 30;
+        a *= 0xbf58476d1ce4e5b9ULL;
+        b ^= b >> 30;
+        b *= 0x94d049bb133111ebULL;
+        uint64_t h = a ^ (b + 0x9e3779b97f4a7c15ULL + (a << 6) + (a >> 2));
+        h ^= h >> 31;
+        return static_cast<size_t>(h);
+      }
+    };
+
+    // Pairs with bra_dim * ket_dim <= kDirectWMaxPQ fold strengths into W
+    // directly; larger pairs accumulate per-component Y_c and flush once.
+    static constexpr size_t kDirectWMaxPQ = 16;
+
+    // Large-pq per-block branch cache: WKey -> span [first, last) in `items`.
+    // Index 0 is a permanent sentinel for a branch whose components all vanish.
+    static constexpr uint32_t kEmptyBranch = 0;
     struct BranchItem
     {
       uint32_t c_id;
       const double* strengths; // [tensor_a][k][z]
     };
+    boost::unordered_flat_map<WKey, uint32_t, WKeyHash> branch_map;
     std::vector<BranchItem> items;
-    std::vector<std::pair<uint32_t, uint32_t>> branch_items; // [first, last)
+    std::vector<std::pair<uint32_t, uint32_t>> branch_items{{0, 0}};
+
+    // Small-pq per-block folded W cache: WKey -> index in `w_entries` backed
+    // by flat pools w_cols_pool / w_data_pool (0 = kEmptyWId sentinel).
+    static constexpr uint32_t kEmptyWId = 0;
+    static constexpr size_t kMaxWCachedDoubles = 4'000'000; // ~32 MB cap
+    boost::unordered_flat_map<WKey, uint32_t, WKeyHash> w_map;
+    std::vector<WEntry> w_entries{1};
+    std::vector<WActiveCol> w_cols_pool;
+    std::vector<double> w_data_pool;
+    std::vector<WActiveCol> w_touched_cols;
+    std::vector<double> w_buf;
 
 #ifdef SAM_ME_STATS
     struct Stats
@@ -193,7 +258,27 @@ namespace U3xU4
         comp_map.clear();
         c_entries.resize(1);
         y_off.assign(1, -1);
+        branch_map.clear();
+        items.clear();
+        branch_items.resize(1);
+        w_map.clear();
+        w_entries.resize(1);
+        w_cols_pool.clear();
+        w_data_pool.clear();
         cur_block = blk;
+      }
+    }
+
+    // Evict small-pq W pool between tensors (never mid-tensor) so active
+    // branch w_id handles stay valid through compute_RMEs_stream().
+    void maybe_evict_w()
+    {
+      if (w_data_pool.size() > kMaxWCachedDoubles)
+      {
+        w_map.clear();
+        w_entries.resize(1);
+        w_cols_pool.clear();
+        w_data_pool.clear();
       }
     }
 
@@ -449,6 +534,122 @@ namespace U3xU4
       return id;
     }
 
+    // Build or fetch the folded WEntry for a small-pq pair (bra_dim * ket_dim
+    // <= kDirectWMaxPQ) by contracting branch strengths with cached CEntrys
+    // into the flat block-local pools.
+    template <class CGCs, class Racah9, class U3DB, class U4DB, class LabelsVec,
+              class StrengthsList>
+    uint32_t get_or_build_direct_w(
+        uint32_t tensor_id, uint32_t orig_idx,
+        uint32_t bra_lbl_id, uint32_t ket_lbl_id,
+        const U3xU4::irrep& bra_irr, const U3xU4::irrep& ket_irr,
+        const U3xU4::irrep& irr,
+        const LabelsVec& bra_labels, size_t bra_dim,
+        const LabelsVec& ket_labels, size_t ket_dim,
+        size_t tensor_amax, size_t rhomax, size_t etamax,
+        const StrengthsList& LLSSTTstrengths,
+        double cgcJ,
+        int ket_JJ, int JJ_opt, int bra_JJ,
+        int ket_MMT, int MMT_opt, int bra_MMT,
+        CGCs& cgcs, Racah9& racah9,
+        U3DB& wigU3SO3db, U4DB& wigU4SU2SU2db)
+    {
+      const WKey key{tensor_id, orig_idx, bra_lbl_id, ket_lbl_id};
+      if (auto it = w_map.find(key); it != w_map.end())
+        return it->second;
+
+      const size_t re = rhomax * etamax;
+      const size_t K = tensor_amax * re;
+      const size_t pq_size = bra_dim * ket_dim;
+      assert(pq_size <= kDirectWMaxPQ);
+      int32_t w_col_map[kDirectWMaxPQ];
+      for (size_t i = 0; i < pq_size; ++i) w_col_map[i] = -1;
+      w_touched_cols.clear();
+      w_buf.clear();
+
+      for (const auto& [kmax, LL, zmax, SS, TT, strengths] : LLSSTTstrengths)
+      {
+        const uint32_t c_id = get_component(
+            bra_irr, ket_irr, irr,
+            static_cast<size_t>(kmax), LL, static_cast<size_t>(zmax),
+            SS, TT, rhomax, etamax, bra_lbl_id, ket_lbl_id,
+            bra_labels, bra_dim, ket_labels, ket_dim,
+            cgcJ, ket_JJ, JJ_opt, bra_JJ, ket_MMT, MMT_opt, bra_MMT,
+            cgcs, racah9, wigU3SO3db, wigU4SU2SU2db);
+        if (c_id == kEmptyComp) continue;
+
+        const double* s_ptr = nullptr;
+        if constexpr (requires { strengths->data(); })
+          s_ptr = strengths->data();
+        else
+          s_ptr = strengths.data();
+
+        const CEntry& C = c_entries[c_id];
+        const size_t kz = C.kmax * C.zmax;
+        const size_t N_c = C.cols.size();
+        for (size_t ci = 0; ci < N_c; ++ci)
+        {
+          const WActiveCol& ac = C.cols[ci];
+          int32_t col = w_col_map[ac.pq];
+          if (col < 0)
+          {
+            col = static_cast<int32_t>(w_touched_cols.size());
+            w_col_map[ac.pq] = col;
+            w_touched_cols.push_back(ac);
+            w_buf.resize(w_buf.size() + K, 0.0);
+          }
+          double* dst = w_buf.data() + static_cast<size_t>(col) * K;
+          const double* c_row = C.data.data() + ci * C.K;
+          for (size_t a0 = 0; a0 < tensor_amax; ++a0)
+          {
+            const double* s_a = s_ptr + a0 * kz;
+            double* d_a = dst + a0 * re;
+            for (size_t j = 0; j < kz; ++j)
+            {
+              const double sc = s_a[j];
+              if (sc == 0.0) continue;
+              const double* c_j = c_row + j * re;
+              for (size_t t = 0; t < re; ++t) d_a[t] += sc * c_j[t];
+            }
+          }
+        }
+      }
+
+      if (w_touched_cols.empty())
+      {
+        w_map.emplace(key, kEmptyWId);
+        return kEmptyWId;
+      }
+
+      const uint32_t col_off = static_cast<uint32_t>(w_cols_pool.size());
+      const uint32_t data_off = static_cast<uint32_t>(w_data_pool.size());
+      uint32_t col_cnt = 0;
+      for (size_t c = 0; c < w_touched_cols.size(); ++c)
+      {
+        const double* src = w_buf.data() + c * K;
+        bool nonzero = false;
+        for (size_t k = 0; k < K; ++k)
+          if (src[k] != 0.0) { nonzero = true; break; }
+        if (nonzero)
+        {
+          w_cols_pool.push_back(w_touched_cols[c]);
+          w_data_pool.insert(w_data_pool.end(), src, src + K);
+          ++col_cnt;
+        }
+      }
+
+      if (col_cnt == 0)
+      {
+        w_map.emplace(key, kEmptyWId);
+        return kEmptyWId;
+      }
+
+      const uint32_t id = static_cast<uint32_t>(w_entries.size());
+      w_entries.push_back({col_off, col_cnt, data_off, static_cast<uint32_t>(K)});
+      w_map.emplace(key, id);
+      return id;
+    }
+
     // Y_c += phase * R * strengths_c for one branch, from a streaming
     // RmeStepBuf R (row-major [(bra_a, ket_a) x (a0, rho, eta)]) and the
     // branch strengths of component c (row-major [a0 x (k, z)]).
@@ -477,6 +678,17 @@ namespace U3xU4
       stats.y_items++;
       stats.y_flops += M * a0max * kz * re;
 #endif
+
+      if (M == 1 && re == 1 && a0max == 1)
+      {
+        const double r = sgn * R[0];
+        if (r == 0.0) return;
+        if (kz == 1)
+          Y[0] += r * strengths[0];
+        else
+          for (size_t j = 0; j < kz; ++j) Y[j] += r * strengths[j];
+        return;
+      }
 
       if (re == 1)
       {
@@ -529,14 +741,15 @@ namespace U3xU4
       y_buf.clear();
     }
 
-    // MEs += R * W^T over the active columns of W, with R row-major
-    // [(bra_amax * ket_amax) x K] and W row-major [N x K].
+    // MEs += (ApplySign ? phase : 1) * R * W^T over the active columns of W,
+    // with R row-major [(bra_amax * ket_amax) x K] and W row-major [N x K].
+    template <bool ApplySign = false>
     inline void accumulate_block(const double* r_ptr, size_t K,
                                  const WActiveCol* cols, const double* w_ptr,
                                  size_t N,
                                  size_t bra_amax, size_t bra_dim,
                                  size_t ket_amax, size_t ket_dim,
-                                 double* MEs)
+                                 double* MEs, int8_t phase = 1)
     {
       if (N == 0) return;
 
@@ -547,33 +760,39 @@ namespace U3xU4
       stats.flush_cols += N;
       if (M == 1) stats.flush_m1++;
 #endif
+      const double sgn = ApplySign ? static_cast<double>(phase) : 1.0;
 
       // Common fast path (~99% of calls): bra_amax == ket_amax == 1.
       if (M == 1)
       {
         if (K == 1)
         {
-          const double r0 = r_ptr[0];
+          const double r0 = ApplySign ? (sgn * r_ptr[0]) : r_ptr[0];
           for (size_t c = 0; c < N; ++c)
             MEs[cols[c].pq] += r0 * w_ptr[c];
         }
         else if (K == 2)
         {
-          const double r0 = r_ptr[0], r1 = r_ptr[1];
+          const double r0 = ApplySign ? (sgn * r_ptr[0]) : r_ptr[0];
+          const double r1 = ApplySign ? (sgn * r_ptr[1]) : r_ptr[1];
           for (size_t c = 0; c < N; ++c)
             MEs[cols[c].pq] += r0 * w_ptr[2 * c] + r1 * w_ptr[2 * c + 1];
         }
         else if (K == 3)
         {
-          const double r0 = r_ptr[0], r1 = r_ptr[1], r2 = r_ptr[2];
+          const double r0 = ApplySign ? (sgn * r_ptr[0]) : r_ptr[0];
+          const double r1 = ApplySign ? (sgn * r_ptr[1]) : r_ptr[1];
+          const double r2 = ApplySign ? (sgn * r_ptr[2]) : r_ptr[2];
           for (size_t c = 0; c < N; ++c)
             MEs[cols[c].pq] += r0 * w_ptr[3 * c] + r1 * w_ptr[3 * c + 1] +
                                r2 * w_ptr[3 * c + 2];
         }
         else if (K == 4)
         {
-          const double r0 = r_ptr[0], r1 = r_ptr[1], r2 = r_ptr[2],
-                       r3 = r_ptr[3];
+          const double r0 = ApplySign ? (sgn * r_ptr[0]) : r_ptr[0];
+          const double r1 = ApplySign ? (sgn * r_ptr[1]) : r_ptr[1];
+          const double r2 = ApplySign ? (sgn * r_ptr[2]) : r_ptr[2];
+          const double r3 = ApplySign ? (sgn * r_ptr[3]) : r_ptr[3];
           for (size_t c = 0; c < N; ++c)
             MEs[cols[c].pq] += r0 * w_ptr[4 * c] + r1 * w_ptr[4 * c + 1] +
                                r2 * w_ptr[4 * c + 2] + r3 * w_ptr[4 * c + 3];
@@ -585,7 +804,7 @@ namespace U3xU4
             const double* wc = w_ptr + c * K;
             double s = 0.0;
             for (size_t k = 0; k < K; ++k) s += r_ptr[k] * wc[k];
-            MEs[cols[c].pq] += s;
+            MEs[cols[c].pq] += ApplySign ? (sgn * s) : s;
           }
         }
         return;
@@ -621,16 +840,34 @@ namespace U3xU4
       }
 
       const size_t C = ket_amax * ket_dim;
-      for (size_t bra_a = 0; bra_a < bra_amax; ++bra_a)
+      if (!ApplySign || phase > 0)
       {
-        const size_t i_base = bra_a * bra_dim;
-        for (size_t ket_a = 0; ket_a < ket_amax; ++ket_a)
+        for (size_t bra_a = 0; bra_a < bra_amax; ++bra_a)
         {
-          const size_t j_base = ket_a * ket_dim;
-          const double* d_row =
-              delta_buf.data() + (bra_a * ket_amax + ket_a) * N;
-          for (size_t c = 0; c < N; ++c)
-            MEs[(i_base + cols[c].p) * C + (j_base + cols[c].q)] += d_row[c];
+          const size_t i_base = bra_a * bra_dim;
+          for (size_t ket_a = 0; ket_a < ket_amax; ++ket_a)
+          {
+            const size_t j_base = ket_a * ket_dim;
+            const double* d_row =
+                delta_buf.data() + (bra_a * ket_amax + ket_a) * N;
+            for (size_t c = 0; c < N; ++c)
+              MEs[(i_base + cols[c].p) * C + (j_base + cols[c].q)] += d_row[c];
+          }
+        }
+      }
+      else
+      {
+        for (size_t bra_a = 0; bra_a < bra_amax; ++bra_a)
+        {
+          const size_t i_base = bra_a * bra_dim;
+          for (size_t ket_a = 0; ket_a < ket_amax; ++ket_a)
+          {
+            const size_t j_base = ket_a * ket_dim;
+            const double* d_row =
+                delta_buf.data() + (bra_a * ket_amax + ket_a) * N;
+            for (size_t c = 0; c < N; ++c)
+              MEs[(i_base + cols[c].p) * C + (j_base + cols[c].q)] -= d_row[c];
+          }
         }
       }
     }
@@ -686,6 +923,126 @@ namespace U3xU4
       U3xU4::WBlockCache& w_cache,
       double* MEs)
   {
+    const size_t n_omega = ubra.omega.size();
+    assert(w_cache.y_touched.empty());
+
+    // Small-column path: fold strengths into a compact flat-pool WEntry per
+    // branch (built from CEntry) and stream MEs += phase * R * W^T directly.
+    if (bra_dim * ket_dim <= WBlockCache::kDirectWMaxPQ)
+    {
+      struct StreamCtxW
+      {
+        WBlockCache* w_cache;
+        const ActiveBranch* active;
+        size_t bra_amax, bra_dim, ket_amax, ket_dim;
+        double* MEs;
+      };
+
+      auto on_branch_w = [](void* raw, size_t active_idx,
+                            const RmeStepBuf& fin, int8_t phase)
+      {
+        auto* ctx = static_cast<StreamCtxW*>(raw);
+        WBlockCache& wc = *ctx->w_cache;
+        const WEntry& W = wc.w_entries[ctx->active[active_idx].w_id];
+        assert(fin.a0 * fin.rho * fin.eta == W.K);
+        assert(fin.af == ctx->bra_amax && fin.ai == ctx->ket_amax);
+        wc.accumulate_block<true>(
+            fin.data.data(), W.K,
+            wc.w_cols_pool.data() + W.col_off,
+            wc.w_data_pool.data() + W.data_off,
+            W.col_cnt, ctx->bra_amax, ctx->bra_dim,
+            ctx->ket_amax, ctx->ket_dim, ctx->MEs, phase);
+      };
+
+      for (const auto& tensor_id : tensors2)
+      {
+        if (tensor_shell_info.first_shell[tensor_id] > max_first_shell) continue;
+        const auto& tensor = tensors[tensor_id];
+        const uint32_t branch_base = tensor_shell_info.branch_offset[tensor_id];
+        const uint32_t* branch_perm =
+            tensor_shell_info.branch_perm.data() + branch_base;
+
+        ASM_TIC(_t_unify);
+        const bool ok = uT_view.unify(tensor, ubra, uket, /*prevalidated=*/true,
+                                      branch_perm);
+        ASM_TOC(unify, _t_unify);
+#ifdef SAM_ME_STATS
+        w_cache.stats.tensors_visited++;
+#endif
+        if (!ok) continue;
+#ifdef SAM_ME_STATS
+        w_cache.stats.unify_ok++;
+        w_cache.stats.branches += uT_view.n_branches();
+#endif
+
+        w_cache.maybe_evict_w();
+        uT_view.active_branches.clear();
+        {
+#ifdef TIME_ASSEMBLY
+          AsmScope _sw(g_asm_prof[ASM_TID].work);
+#endif
+          const size_t n_br = uT_view.n_branches();
+          for (size_t b = 0; b < n_br; ++b)
+          {
+            const uint32_t orig_idx = uT_view.surviving_omega_idx[b];
+            const auto& irr = uT_view.terminal_irrep(orig_idx);
+            const size_t tensor_amax =
+                tensor_shell_info.branch_amax[branch_base + orig_idx];
+            const size_t rhomax =
+                (n_omega > 0)
+                    ? static_cast<size_t>(uT_view.branch_rho_acbd(b, n_omega - 1))
+                    : static_cast<size_t>(
+                          u3::Rho(ket_irr.u3(), irr.u3(), bra_irr.u3()));
+            const size_t etamax =
+                (n_omega > 0)
+                    ? static_cast<size_t>(uT_view.branch_eta_acbd(b, n_omega - 1))
+                    : static_cast<size_t>(
+                          u4::Eta(ket_irr.u4(), irr.u4(), bra_irr.u4()));
+
+            const auto& LLSSTTstrengths = [&]() -> const auto&
+            {
+              if constexpr (std::is_same_v<TensorType,
+                                           MultiShellTensor_ShareGammas_phys>)
+                return tensor.Omegas_LLSSTTstrengths()[orig_idx].second;
+              else
+                return tensor.LLSSTTstrengths();
+            }();
+
+            const uint32_t w_id = w_cache.get_or_build_direct_w(
+                static_cast<uint32_t>(tensor_id), orig_idx,
+                bra_lbl_id, ket_lbl_id,
+                bra_irr, ket_irr, irr,
+                bra_labels, bra_dim, ket_labels, ket_dim,
+                tensor_amax, rhomax, etamax, LLSSTTstrengths,
+                cgcJ, ket_JJ, JJ_opt, bra_JJ,
+                ket_MMT, MMT_opt, bra_MMT,
+                cgcs, racah9, wigU3SO3db, wigU4SU2SU2db);
+            if (w_id != WBlockCache::kEmptyWId)
+              uT_view.active_branches.push_back(
+                  {static_cast<uint32_t>(b), w_id});
+          }
+        }
+#ifdef SAM_ME_STATS
+        w_cache.stats.active += uT_view.active_branches.size();
+#endif
+
+        if (uT_view.active_branches.empty()) continue;
+
+        StreamCtxW sctx{&w_cache, uT_view.active_branches.data(),
+                        bra_amax, bra_dim, ket_amax, ket_dim, MEs};
+        ASM_TIC(_t_rme);
+        uT_view.compute_RMEs_stream(ubra, uket, gelfand_labels, RMEdb,
+                                    uT_view.active_branches.data(),
+                                    uT_view.active_branches.size(),
+                                    on_branch_w, &sctx, &single_rme_cache,
+                                    &rme_scratch);
+        ASM_TOC(rme, _t_rme);
+      }
+      return;
+    }
+
+    // Large-column path: cache each branch's surviving component list once per
+    // block, accumulate RMEs into Y_c, and contract Y_c * C_c^T once per pair.
     struct StreamCtx
     {
       WBlockCache* w_cache;
@@ -701,9 +1058,6 @@ namespace U3xU4
       for (uint32_t it = first; it < last; ++it)
         wc.accumulate_y(fin, phase, wc.items[it].c_id, wc.items[it].strengths);
     };
-
-    const size_t n_omega = ubra.omega.size();
-    assert(w_cache.y_touched.empty());
 
     for (const auto& tensor_id : tensors2)
     {
@@ -726,11 +1080,9 @@ namespace U3xU4
       w_cache.stats.branches += uT_view.n_branches();
 #endif
 
-      // Map surviving branches to their non-vanishing components before
-      // computing RMEs.
+      // Map surviving branches to their cached non-vanishing component lists
+      // before computing RMEs.
       uT_view.active_branches.clear();
-      w_cache.items.clear();
-      w_cache.branch_items.clear();
       {
 #ifdef TIME_ASSEMBLY
         AsmScope _sw(g_asm_prof[ASM_TID].work);
@@ -739,56 +1091,73 @@ namespace U3xU4
         for (size_t b = 0; b < n_br; ++b)
         {
           const uint32_t orig_idx = uT_view.surviving_omega_idx[b];
-          const auto& irr = uT_view.terminal_irrep(orig_idx);
-          const size_t rhomax =
-              (n_omega > 0)
-                  ? static_cast<size_t>(uT_view.branch_rho_acbd(b, n_omega - 1))
-                  : static_cast<size_t>(
-                        u3::Rho(ket_irr.u3(), irr.u3(), bra_irr.u3()));
-          const size_t etamax =
-              (n_omega > 0)
-                  ? static_cast<size_t>(uT_view.branch_eta_acbd(b, n_omega - 1))
-                  : static_cast<size_t>(
-                        u4::Eta(ket_irr.u4(), irr.u4(), bra_irr.u4()));
-
-          const auto& LLSSTTstrengths = [&]() -> const auto&
+          const WBlockCache::WKey bkey{static_cast<uint32_t>(tensor_id),
+                                       orig_idx, bra_lbl_id, ket_lbl_id};
+          uint32_t b_id;
+          if (auto it = w_cache.branch_map.find(bkey);
+              it != w_cache.branch_map.end())
           {
-            if constexpr (std::is_same_v<TensorType,
-                                         MultiShellTensor_ShareGammas_phys>)
-              return tensor.Omegas_LLSSTTstrengths()[orig_idx].second;
-            else
-              return tensor.LLSSTTstrengths();
-          }();
-
-          const uint32_t first = static_cast<uint32_t>(w_cache.items.size());
-          for (const auto& [kmax, LL, zmax, SS, TT, strengths] :
-               LLSSTTstrengths)
+            b_id = it->second;
+          }
+          else
           {
-            const uint32_t c_id = w_cache.get_component(
-                bra_irr, ket_irr, irr,
-                static_cast<size_t>(kmax), LL, static_cast<size_t>(zmax),
-                SS, TT, rhomax, etamax, bra_lbl_id, ket_lbl_id,
-                bra_labels, bra_dim, ket_labels, ket_dim,
-                cgcJ, ket_JJ, JJ_opt, bra_JJ, ket_MMT, MMT_opt, bra_MMT,
-                cgcs, racah9, wigU3SO3db, wigU4SU2SU2db);
-            if (c_id == WBlockCache::kEmptyComp) continue;
+            const auto& irr = uT_view.terminal_irrep(orig_idx);
+            const size_t rhomax =
+                (n_omega > 0)
+                    ? static_cast<size_t>(uT_view.branch_rho_acbd(b, n_omega - 1))
+                    : static_cast<size_t>(
+                          u3::Rho(ket_irr.u3(), irr.u3(), bra_irr.u3()));
+            const size_t etamax =
+                (n_omega > 0)
+                    ? static_cast<size_t>(uT_view.branch_eta_acbd(b, n_omega - 1))
+                    : static_cast<size_t>(
+                          u4::Eta(ket_irr.u4(), irr.u4(), bra_irr.u4()));
 
-            const double* s_ptr = nullptr;
-            if constexpr (requires { strengths->data(); })
-              s_ptr = strengths->data();
+            const auto& LLSSTTstrengths = [&]() -> const auto&
+            {
+              if constexpr (std::is_same_v<TensorType,
+                                           MultiShellTensor_ShareGammas_phys>)
+                return tensor.Omegas_LLSSTTstrengths()[orig_idx].second;
+              else
+                return tensor.LLSSTTstrengths();
+            }();
+
+            const uint32_t first = static_cast<uint32_t>(w_cache.items.size());
+            for (const auto& [kmax, LL, zmax, SS, TT, strengths] :
+                 LLSSTTstrengths)
+            {
+              const uint32_t c_id = w_cache.get_component(
+                  bra_irr, ket_irr, irr,
+                  static_cast<size_t>(kmax), LL, static_cast<size_t>(zmax),
+                  SS, TT, rhomax, etamax, bra_lbl_id, ket_lbl_id,
+                  bra_labels, bra_dim, ket_labels, ket_dim,
+                  cgcJ, ket_JJ, JJ_opt, bra_JJ, ket_MMT, MMT_opt, bra_MMT,
+                  cgcs, racah9, wigU3SO3db, wigU4SU2SU2db);
+              if (c_id == WBlockCache::kEmptyComp) continue;
+
+              const double* s_ptr = nullptr;
+              if constexpr (requires { strengths->data(); })
+                s_ptr = strengths->data();
+              else
+                s_ptr = strengths.data();
+              w_cache.items.push_back({c_id, s_ptr});
+            }
+
+            const uint32_t last = static_cast<uint32_t>(w_cache.items.size());
+            if (last > first)
+            {
+              b_id = static_cast<uint32_t>(w_cache.branch_items.size());
+              w_cache.branch_items.emplace_back(first, last);
+            }
             else
-              s_ptr = strengths.data();
-            w_cache.items.push_back({c_id, s_ptr});
+            {
+              b_id = WBlockCache::kEmptyBranch;
+            }
+            w_cache.branch_map.emplace(bkey, b_id);
           }
 
-          const uint32_t last = static_cast<uint32_t>(w_cache.items.size());
-          if (last > first)
-          {
-            uT_view.active_branches.push_back(
-                {static_cast<uint32_t>(b),
-                 static_cast<uint32_t>(w_cache.branch_items.size())});
-            w_cache.branch_items.emplace_back(first, last);
-          }
+          if (b_id != WBlockCache::kEmptyBranch)
+            uT_view.active_branches.push_back({static_cast<uint32_t>(b), b_id});
         }
       }
 #ifdef SAM_ME_STATS
