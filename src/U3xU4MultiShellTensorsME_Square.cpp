@@ -507,7 +507,12 @@ namespace U3xU4
 #pragma omp critical
       {
         const auto& t = w_cache.stats;
-        std::cerr << "[stats] thread " << omp_get_thread_num()
+#ifdef USE_OPENMP
+        const int tid = omp_get_thread_num();
+#else
+        const int tid = 0;
+#endif
+        std::cerr << "[stats] thread " << tid
                   << " blocks=" << t.blocks << " pairs=" << t.pairs
                   << " tensors_visited=" << t.tensors_visited
                   << " unify_ok=" << t.unify_ok << " branches=" << t.branches

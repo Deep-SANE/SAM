@@ -75,7 +75,8 @@ namespace U3xU4
     size_t kmax = 0, zmax = 0, rhomax = 0, etamax = 0;
     size_t K = 0; // kmax * zmax * rhomax * etamax
     std::vector<WActiveCol> cols;
-    std::vector<double> data; // row-major [cols.size() x K], K as (k, z, rho, eta)
+    // row-major [cols.size() x K], K ordered as (k, z, rho, eta):
+    std::vector<double> data;
   };
 
   struct WBlockCache
