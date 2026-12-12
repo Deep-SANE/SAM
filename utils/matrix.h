@@ -87,59 +87,151 @@ namespace utils
       rows[r].vals.push_back(v);
     }
 
-    // Finalize: sort + merge + CSR build
-    void finalize()
+    // Finalize: sort + merge + CSR build.
+    //
+    // col_block (optional) gives the block id of every column, for builders
+    // that emit each row as runs of strictly increasing columns, one run per
+    // (row, column block) contribution (e.g. one run per connected ket irrep).
+    // Run boundaries are then exactly the block changes, and when the runs do
+    // not overlap, ordering them by their first column sorts the row without
+    // an element-wise sort. Rows that do not have this structure (or rows of
+    // a matrix finalized without col_block) are sorted and merged entry by
+    // entry. The result is the same either way: strictly increasing columns
+    // per row, duplicates summed, entries with |value| <= 1e-10 dropped.
+    void finalize(const std::vector<uint32_t>* col_block = nullptr)
     {
       if (finalized) return;
+      assert(col_block == nullptr ||
+             col_block->size() >= static_cast<size_t>(ncols_));
 
       size_t nnz = 0;
 
       // (I) sort + merge each row
 #ifdef USE_OPENMP
-#pragma omp parallel for reduction(+:nnz)
+#pragma omp parallel reduction(+:nnz)
 #endif
-      for (Index i = 0; i < nrows_; i++)
       {
-        auto& row = rows[i];
-        if (row.cols.empty()) continue;
-        auto n = row.cols.size();
-
-        // zip into pairs for sorting (temporary, freed at end of scope)
-        std::vector<std::pair<ColIndex, double>> pairs(n);
-        for (size_t k = 0; k < n; k++)
-          pairs[k] = {row.cols[k], row.vals[k]};
-
-        std::sort(pairs.begin(), pairs.end(),
-                  [](const auto& a, const auto& b) { return a.first < b.first; });
-
-        // merge duplicates, write back into SoA
-        size_t write = 0;
-        for (size_t k = 0; k < n;)
+        struct Run
         {
-          ColIndex col = pairs[k].first;
-          double val   = pairs[k].second;
+          ColIndex first;
+          uint32_t start, end;
+        };
+        std::vector<Run> runs;
+        std::vector<ColIndex> tmp_cols;
+        std::vector<double> tmp_vals;
+        std::vector<std::pair<ColIndex, double>> pairs;
 
-          size_t l = k + 1;
-          while (l < n && pairs[l].first == col)
+#ifdef USE_OPENMP
+#pragma omp for
+#endif
+        for (Index i = 0; i < nrows_; i++)
+        {
+          auto& row = rows[i];
+          if (row.cols.empty()) continue;
+          const size_t n = row.cols.size();
+
+          // sorted (or ordered by runs) without duplicate columns?
+          bool sorted = (col_block != nullptr);
+          if (sorted)
           {
-            val += pairs[l].second;
-            l++;
+            const auto& blk = *col_block;
+            runs.clear();
+            uint32_t cur = blk[row.cols[0]];
+            runs.push_back({row.cols[0], 0, 0});
+            for (size_t k = 1; k < n && sorted; k++)
+            {
+              const uint32_t b = blk[row.cols[k]];
+              if (b != cur)
+              {
+                runs.back().end = static_cast<uint32_t>(k);
+                runs.push_back({row.cols[k], static_cast<uint32_t>(k), 0});
+                cur = b;
+              }
+              else if (row.cols[k] <= row.cols[k - 1])
+                sorted = false;
+            }
+            runs.back().end = static_cast<uint32_t>(n);
+
+            if (sorted && runs.size() > 1)
+            {
+              std::sort(runs.begin(), runs.end(),
+                        [](const Run& x, const Run& y)
+                        { return x.first < y.first; });
+              for (size_t r = 0; r + 1 < runs.size() && sorted; r++)
+                sorted = row.cols[runs[r].end - 1] < runs[r + 1].first;
+
+              if (sorted)
+              {
+                if (tmp_cols.size() < n) tmp_cols.resize(n);
+                if (tmp_vals.size() < n) tmp_vals.resize(n);
+                size_t w = 0;
+                for (const auto& run : runs)
+                  for (uint32_t k = run.start; k < run.end; k++, w++)
+                  {
+                    tmp_cols[w] = row.cols[k];
+                    tmp_vals[w] = row.vals[k];
+                  }
+                assert(w == n);
+                std::copy(tmp_cols.begin(), tmp_cols.begin() + n,
+                          row.cols.begin());
+                std::copy(tmp_vals.begin(), tmp_vals.begin() + n,
+                          row.vals.begin());
+              }
+            }
           }
 
-          if (std::fabs(val) > 1e-10)
+          size_t write = 0;
+          if (sorted)
           {
-            row.cols[write] = col;
-            row.vals[write] = val;
-            write++;
+            // drop negligible values only
+            for (size_t k = 0; k < n; k++)
+              if (std::fabs(row.vals[k]) > 1e-10)
+              {
+                row.cols[write] = row.cols[k];
+                row.vals[write] = row.vals[k];
+                write++;
+              }
           }
-          k = l;
+          else
+          {
+            // zip into pairs for sorting
+            if (pairs.size() < n) pairs.resize(n);
+            for (size_t k = 0; k < n; k++)
+              pairs[k] = {row.cols[k], row.vals[k]};
+
+            std::sort(pairs.begin(), pairs.begin() + n,
+                      [](const auto& a, const auto& b)
+                      { return a.first < b.first; });
+
+            // merge duplicates, write back into SoA
+            for (size_t k = 0; k < n;)
+            {
+              ColIndex col = pairs[k].first;
+              double val   = pairs[k].second;
+
+              size_t l = k + 1;
+              while (l < n && pairs[l].first == col)
+              {
+                val += pairs[l].second;
+                l++;
+              }
+
+              if (std::fabs(val) > 1e-10)
+              {
+                row.cols[write] = col;
+                row.vals[write] = val;
+                write++;
+              }
+              k = l;
+            }
+          }
+
+          row.cols.resize(write);
+          row.cols.shrink_to_fit();
+          row.vals.resize(write);
+          row.vals.shrink_to_fit();
+          nnz += write;
         }
-
-        row.cols.resize(write);
-        row.cols.shrink_to_fit();
-        row.vals.resize(write);
-        row.vals.shrink_to_fit();
-        nnz += write;
       }
 
       // (II) build row_ptr from row sizes, then allocate CSR

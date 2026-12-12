@@ -568,15 +568,30 @@ namespace U3xU4
     print_rss("after sam::clear + RMEdb::finalize", mpi_rank, mpi_size);
 #endif
 
+    // column -> irrep id: each connected pair emits, into each of its rows,
+    // one run of increasing columns inside one irrep, so finalize() can order
+    // a row by its runs
+    std::vector<uint32_t> col_block(dim);
+    for (size_t id = 0; id < irreps.size(); ++id)
+    {
+      const auto& lbl = labels[id];
+      const size_t irrep_dim = irreps[id].alphamax() *
+                               (lbl.back()[5] + lbl.back()[0] * lbl.back()[2]);
+      const size_t off = irreps.offset(id);
+      assert(off + irrep_dim <= static_cast<size_t>(dim));
+      std::fill(col_block.begin() + off, col_block.begin() + off + irrep_dim,
+                static_cast<uint32_t>(id));
+    }
+
 #ifdef USE_MPI
     std::cerr << "Finalize global CSR on rank " << mpi_rank << std::endl;
-    global.finalize();
+    global.finalize(&col_block);
     std::cerr << "Finish computing " << global.size()
               << " matrix elements on rank " << mpi_rank << std::endl;
     MPI_Barrier(MPI_COMM_WORLD);
 #else
     std::cerr << "Finalize global CSR" << std::endl;
-    global.finalize();
+    global.finalize(&col_block);
     std::cout << "Finish computing " << global.size() << " matrix elements"
               << std::endl;
 #endif
