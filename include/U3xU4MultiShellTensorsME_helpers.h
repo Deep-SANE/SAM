@@ -175,21 +175,74 @@ namespace U3xU4
   // simply persists (still correct).
   inline thread_local uint32_t g_asm_block = 0xFFFFFFFFu;
 
+  namespace detail
+  {
+    inline thread_local std::vector<void (*)()> g_asm_coeff_clearers;
+
+    template <class Map>
+    struct AsmBlockCacheSlot
+    {
+      Map map;
+      uint32_t cur = 0xFFFFFFFFu;
+    };
+
+    template <class Map>
+    inline AsmBlockCacheSlot<Map>& asm_coeff_slot()
+    {
+      thread_local AsmBlockCacheSlot<Map> slot;
+      thread_local bool registered = []()
+      {
+        g_asm_coeff_clearers.push_back([]()
+        {
+          auto& s = asm_coeff_slot<Map>();
+          Map().swap(s.map);
+          s.cur = 0xFFFFFFFFu;
+        });
+        return true;
+      }();
+      (void)registered;
+      return slot;
+    }
+
+    // Internal flag allowing MatrixElements_Eigen to delegate to
+    // MatrixElements_CSR while always assembling the full local matrix even
+    // when mpi_size > 1.
+    inline thread_local bool g_force_full_local_csr = false;
+
+    struct ForceFullLocalCSRGuard
+    {
+      bool prev;
+      ForceFullLocalCSRGuard() : prev(g_force_full_local_csr)
+      {
+        g_force_full_local_csr = true;
+      }
+      ~ForceFullLocalCSRGuard() { g_force_full_local_csr = prev; }
+    };
+  } // namespace detail
+
+  // Swap-free all per-thread cached_U3SO3 / cached_U4SU2SU2 maps (releasing
+  // their bucket arrays) and reset g_asm_block.
+  inline void clear_asm_coeff_caches()
+  {
+    for (auto fn : detail::g_asm_coeff_clearers) fn();
+    g_asm_block = 0xFFFFFFFFu;
+  }
+
   template <class DB>
   const auto& cached_U3SO3(DB& db, int a, int b, int c, int d, int e,
                            int f, int g, int h, int i)
   {
     using Key = std::array<uint8_t, 9>;
     using Val = decltype(db.get_U3SO3(a, b, c, d, e, f, g, h, i));
-    thread_local boost::unordered_flat_map<Key, Val, boost::hash<Key>> cache;
-    thread_local uint32_t cur = 0xFFFFFFFFu;
-    if (g_asm_block != cur) { cache.clear(); cur = g_asm_block; }
+    using Map = boost::unordered_flat_map<Key, Val, boost::hash<Key>>;
+    auto& slot = detail::asm_coeff_slot<Map>();
+    if (g_asm_block != slot.cur) { slot.map.clear(); slot.cur = g_asm_block; }
 
     Key k{ (uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d, (uint8_t)e,
            (uint8_t)f, (uint8_t)g, (uint8_t)h, (uint8_t)i };
-    auto it = cache.find(k);
-    if (it != cache.end()) return it->second;
-    return cache.emplace(k, db.get_U3SO3(a, b, c, d, e, f, g, h, i))
+    auto it = slot.map.find(k);
+    if (it != slot.map.end()) return it->second;
+    return slot.map.emplace(k, db.get_U3SO3(a, b, c, d, e, f, g, h, i))
         .first->second;
   }
 
@@ -201,74 +254,134 @@ namespace U3xU4
     using Key = std::array<uint8_t, 15>;
     using Val = decltype(db.get_U4SU2SU2(a, b, c, d, e, f, g, h, i, j,
                                          k, l, m, n, o));
-    thread_local boost::unordered_flat_map<Key, Val, boost::hash<Key>> cache;
-    thread_local uint32_t cur = 0xFFFFFFFFu;
-    if (g_asm_block != cur) { cache.clear(); cur = g_asm_block; }
+    using Map = boost::unordered_flat_map<Key, Val, boost::hash<Key>>;
+    auto& slot = detail::asm_coeff_slot<Map>();
+    if (g_asm_block != slot.cur) { slot.map.clear(); slot.cur = g_asm_block; }
 
     Key key{ (uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d, (uint8_t)e,
              (uint8_t)f, (uint8_t)g, (uint8_t)h, (uint8_t)i, (uint8_t)j,
              (uint8_t)k, (uint8_t)l, (uint8_t)m, (uint8_t)n, (uint8_t)o };
-    auto it = cache.find(key);
-    if (it != cache.end()) return it->second;
-    return cache.emplace(key,
+    auto it = slot.map.find(key);
+    if (it != slot.map.end()) return it->second;
+    return slot.map.emplace(key,
         db.get_U4SU2SU2(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o))
         .first->second;
   }
 
+  // Compact 12-byte connected (bra, ket, tensor-set) descriptor (halves the
+  // 24-byte std::tuple<size_t, size_t, size_t> layout).
+  struct ConnectedIrrepPair
+  {
+    uint32_t bra_id;
+    uint32_t ket_id;
+    uint32_t tset_id;
+  };
+  static_assert(sizeof(ConnectedIrrepPair) == 12);
+
+  // Flat CSR-style storage for connected tensor ID sets (replaces
+  // vector<vector<size_t>> with reserve(100), eliminating 26x over-allocation
+  // and per-gamma-pair heap allocations).
+  struct FlatTensorSets
+  {
+    std::vector<uint32_t> ids;
+    std::vector<uint32_t> offsets{0};
+
+    std::span<const uint32_t> operator[](size_t set_id) const
+    {
+      return {ids.data() + offsets[set_id],
+              offsets[set_id + 1] - offsets[set_id]};
+    }
+
+    size_t size() const { return offsets.empty() ? 0 : offsets.size() - 1; }
+
+    void clear_and_shrink()
+    {
+      std::vector<uint32_t>().swap(ids);
+      std::vector<uint32_t>().swap(offsets);
+    }
+  };
+
+  // Extract terminal (lam, mu, P1, P2, P3) of every irrep in a basis.
+  template <class IrrepsDB>
+  inline std::vector<std::array<int16_t, 5>>
+  make_terminal_irreps(const IrrepsDB& db)
+  {
+    std::vector<std::array<int16_t, 5>> term(db.size());
+    for (size_t id = 0; id < term.size(); ++id)
+    {
+      auto ir = db[id];
+      const U3xU4::irrep& t =
+          ir.omega.empty() ? ir.gamma[0].u3u4() : ir.omega.back().u3u4();
+      term[id] = {static_cast<int16_t>(t.lam()), static_cast<int16_t>(t.mu()),
+                  static_cast<int16_t>(t.P1()), static_cast<int16_t>(t.P2()),
+                  static_cast<int16_t>(t.P3())};
+    }
+    return term;
+  }
+
   // Sort the work list into contiguous terminal-irrep blocks and order the
   // tensors within each connected set by terminal irrep (basis + tensor
-  // reordering, cf. lsu3shell). Returns block_id per connected pair; the
-  // compute loop publishes it to g_asm_block so the block-local coupling-
-  // coefficient tables reuse within a block. Reorders connected_irreps and
-  // connected_tensors in place; only affects locality, not results.
+  // reordering, cf. lsu3shell). Returns block_id per connected pair. Reorders
+  // connected_irreps and connected_tensors in place; only affects locality.
+  // Optional precomputed term_bra / term_ket avoid redundant basis scans.
   template <class IrrepsDB, class TensorType>
   std::vector<uint32_t> reorder_into_blocks(
-      std::vector<std::tuple<size_t, size_t, size_t>>& connected_irreps,
-      std::vector<std::vector<size_t>>& connected_tensors,
-      const IrrepsDB& bras_irreps,   // bra basis (== kets_irreps when square)
-      const IrrepsDB& kets_irreps,   // ket basis
-      const std::vector<TensorType>& tensors)
+      std::vector<ConnectedIrrepPair>& connected_irreps,
+      FlatTensorSets& connected_tensors,
+      const IrrepsDB& bras_irreps,
+      const IrrepsDB& kets_irreps,
+      const std::vector<TensorType>& tensors,
+      const std::vector<std::array<int16_t, 5>>* term_bra_ptr = nullptr,
+      const std::vector<std::array<int16_t, 5>>* term_ket_ptr = nullptr)
   {
-    // terminal (lam, mu, P1, P2, P3) of each irrep, per basis
-    auto make_term = [](const IrrepsDB& db)
+    std::vector<std::array<int16_t, 5>> owned_bra, owned_ket;
+    if (!term_bra_ptr)
     {
-      std::vector<std::array<int16_t, 5>> term(db.size());
-      for (size_t id = 0; id < term.size(); id++)
+      owned_bra = make_terminal_irreps(bras_irreps);
+      term_bra_ptr = &owned_bra;
+    }
+    if (!term_ket_ptr)
+    {
+      if (&bras_irreps == &kets_irreps)
+        term_ket_ptr = term_bra_ptr;
+      else
       {
-        auto ir = db[id];
-        const U3xU4::irrep& t = ir.omega.empty() ? ir.gamma[0].u3u4()
-                                                 : ir.omega.back().u3u4();
-        term[id] = { (int16_t)t.lam(), (int16_t)t.mu(),
-                     (int16_t)t.P1(), (int16_t)t.P2(), (int16_t)t.P3() };
+        owned_ket = make_terminal_irreps(kets_irreps);
+        term_ket_ptr = &owned_ket;
       }
-      return term;
-    };
-    const auto term_bra = make_term(bras_irreps);
-    const auto term_ket = make_term(kets_irreps);
+    }
+    const auto& term_bra = *term_bra_ptr;
+    const auto& term_ket = *term_ket_ptr;
 
     // tensor reordering (ShareGammas has no single terminal irrep -> skip)
     if constexpr (requires (const TensorType& t) { t.getLastIrrep(); })
     {
-      for (auto& t2 : connected_tensors)
-        std::sort(t2.begin(), t2.end(), [&](size_t a, size_t b)
+      const size_t n_sets = connected_tensors.size();
+      for (size_t s = 0; s < n_sets; ++s)
+      {
+        auto beg = connected_tensors.ids.begin() + connected_tensors.offsets[s];
+        auto end =
+            connected_tensors.ids.begin() + connected_tensors.offsets[s + 1];
+        std::sort(beg, end, [&](uint32_t a, uint32_t b)
         {
           const auto& ia = tensors[a].getLastIrrep();
           const auto& ib = tensors[b].getLastIrrep();
           return std::array<int, 5>{ia.lam(), ia.mu(), ia.P1(), ia.P2(), ia.P3()}
                < std::array<int, 5>{ib.lam(), ib.mu(), ib.P1(), ib.P2(), ib.P3()};
         });
+      }
     }
 
     // sort connected pairs by (bra_irr, ket_irr, bra_id) so consecutive pairs
     // reuse both block-local coupling caches and the decoded bra irrep
     std::sort(connected_irreps.begin(), connected_irreps.end(),
-      [&](const auto& x, const auto& y)
+      [&](const ConnectedIrrepPair& x, const ConnectedIrrepPair& y)
       {
-        const auto& bx = term_bra[std::get<0>(x)]; const auto& kx = term_ket[std::get<1>(x)];
-        const auto& by = term_bra[std::get<0>(y)]; const auto& ky = term_ket[std::get<1>(y)];
+        const auto& bx = term_bra[x.bra_id]; const auto& kx = term_ket[x.ket_id];
+        const auto& by = term_bra[y.bra_id]; const auto& ky = term_ket[y.ket_id];
         if (bx != by) return bx < by;
         if (kx != ky) return kx < ky;
-        return std::get<0>(x) < std::get<0>(y);
+        return x.bra_id < y.bra_id;
       });
 
     std::vector<uint32_t> block_id_of_ci(connected_irreps.size());
@@ -279,8 +392,8 @@ namespace U3xU4
       {
         const auto& a = connected_irreps[ci];
         const auto& p = connected_irreps[ci - 1];
-        if (term_bra[std::get<0>(a)] != term_bra[std::get<0>(p)] ||
-            term_ket[std::get<1>(a)] != term_ket[std::get<1>(p)])
+        if (term_bra[a.bra_id] != term_bra[p.bra_id] ||
+            term_ket[a.ket_id] != term_ket[p.ket_id])
           blk++;
       }
       block_id_of_ci[ci] = blk;
@@ -316,6 +429,15 @@ namespace U3xU4
     std::vector<uint32_t> branch_offset; // size = tensors.size() + 1
     std::vector<uint32_t> branch_perm;   // sorted orig_idx per tensor
     std::vector<uint32_t> branch_amax;   // alphamax indexed by offset + orig_idx
+
+    void clear_and_shrink()
+    {
+      std::vector<uint32_t>().swap(shell_mask);
+      std::vector<uint8_t>().swap(first_shell);
+      std::vector<uint32_t>().swap(branch_offset);
+      std::vector<uint32_t>().swap(branch_perm);
+      std::vector<uint32_t>().swap(branch_amax);
+    }
   };
 
   template <typename TensorType>
@@ -441,4 +563,44 @@ namespace U3xU4
     }
     return 255;
   }
+
+  // Consuming CSR builders: identical to MatrixElements_CSR(), except they
+  // release `tensors` immediately after the OMP compute loop and BEFORE
+  // CSRMatrix::finalize() so operator tensors do not overlap with finalize().
+  utils::CSRMatrix MatrixElements_CSR_move(
+      MultiShellTensors_ShareGammas_phys&& tensors,
+      const U3xU4::ManyNucleonBasis& basis,
+      const U3xU4::Table_gelfand& gelfand_labels);
+
+  utils::CSRMatrix MatrixElements_CSR_move(
+      MultiShellTensors_ShareGammas_phys&& tensors,
+      const U3xU4::ManyNucleonBasis& bras,
+      const U3xU4::ManyNucleonBasis& kets,
+      const U3xU4::Table_gelfand& gelfand_labels);
+
+  // Pair of state vectors for matrix-free streaming quadratic form
+  // left^T * M * right.
+  struct QuadraticFormPair
+  {
+    const double* left;   // length = bra_dim
+    const double* right;  // length = ket_dim
+  };
+
+  // Matrix-free streaming quadratic-form evaluators: compute
+  // left[p]^T * M * right[p] for all p directly during block assembly (reusing
+  // WBlockCache, UnifiedShareGammas, and RME_db) without allocating a CSRMatrix
+  // or row buffers, releasing `tensors` before returning. Under MPI, work is
+  // block-distributed across ranks and reduced via MPI_Allreduce.
+  std::vector<double> MatrixElements_QuadraticForm_move(
+      MultiShellTensors_ShareGammas_phys&& tensors,
+      const U3xU4::ManyNucleonBasis& basis,
+      const U3xU4::Table_gelfand& gelfand_labels,
+      std::span<const QuadraticFormPair> pairs);
+
+  std::vector<double> MatrixElements_QuadraticForm_move(
+      MultiShellTensors_ShareGammas_phys&& tensors,
+      const U3xU4::ManyNucleonBasis& bras,
+      const U3xU4::ManyNucleonBasis& kets,
+      const U3xU4::Table_gelfand& gelfand_labels,
+      std::span<const QuadraticFormPair> pairs);
 } // namespace U3xU4

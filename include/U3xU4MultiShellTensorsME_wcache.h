@@ -49,6 +49,7 @@
 // memory is freed immediately on parallel-region exit and separate operator
 // calls never alias.
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
@@ -59,11 +60,16 @@
 #include <utility>
 #include <vector>
 
+#ifdef USE_OPENMP
+#include <omp.h>
+#endif
+
 #include <Eigen/Dense>
 #include <boost/container_hash/hash.hpp>
 #include <boost/unordered/unordered_flat_map.hpp>
 
 #include <RME.h>
+#include <SharedCoeffs.h>
 #include <U3SO3xU3SO3.h>
 #include <U4SU2SU2xU4SU2SU2.h>
 #include <U3xU4MultiShellTensorsME_helpers.h>
@@ -73,21 +79,27 @@ namespace U3xU4
 {
   struct WActiveCol
   {
-    uint32_t p;  // bra subgroup index in [0, bra_dim)
-    uint32_t q;  // ket subgroup index in [0, ket_dim)
+    uint16_t p;  // bra subgroup index in [0, bra_dim)
+    uint16_t q;  // ket subgroup index in [0, ket_dim)
     uint32_t pq; // p * ket_dim + q (direct MEs index when bra_amax == ket_amax == 1)
   };
+  static_assert(sizeof(WActiveCol) == 8);
 
-  // subgroup coupling block C of one tensor component, over its active
-  // (p, q) columns:
+  // Subgroup coupling block C of one tensor component, stored in flat
+  // block-local pools (c_cols_pool / c_data_pool; zero per-component heap
+  // allocations and zero pre-filter over-reservation).
   struct CEntry
   {
-    size_t kmax = 0, zmax = 0, rhomax = 0, etamax = 0;
-    size_t K = 0; // kmax * zmax * rhomax * etamax
-    std::vector<WActiveCol> cols;
-    // row-major [cols.size() x K], K ordered as (k, z, rho, eta):
-    std::vector<double> data;
+    uint32_t col_off = 0;
+    uint32_t col_cnt = 0;
+    uint32_t data_off = 0;
+    uint32_t K = 0; // kmax * zmax * rhomax * etamax
+    uint16_t kmax = 0;
+    uint16_t zmax = 0;
+    uint16_t rhomax = 0;
+    uint16_t etamax = 0;
   };
+  static_assert(sizeof(CEntry) == 24);
 
   // Pre-folded branch weight W[(p, q), (a0, rho, eta)] for small-column pairs
   // (bra_dim * ket_dim <= kDirectWMaxPQ), built from CEntry into flat
@@ -104,23 +116,44 @@ namespace U3xU4
   {
     uint32_t cur_block = 0xFFFFFFFFu;
 
+    // Thread-scaled pool caps (initialized in constructor so total cache RAM
+    // across all OpenMP threads stays bounded). Evictions trigger at half cap
+    // so std::vector geometric growth never doubles past the cap.
+    size_t max_w_doubles = 4'000'000;
+    size_t max_w_entries = 250'000;
+    size_t max_c_doubles = 8'000'000;
+    size_t max_branch_entries = 250'000;
+
+    WBlockCache()
+    {
+      int nt = 1;
+#ifdef USE_OPENMP
+      nt = std::max(1, omp_get_num_threads());
+#endif
+      max_w_doubles = std::clamp<size_t>(
+          16'000'000 / static_cast<size_t>(nt), 500'000, 4'000'000);
+      max_c_doubles = std::clamp<size_t>(
+          32'000'000 / static_cast<size_t>(nt), 1'000'000, 8'000'000);
+      const size_t entry_div = std::max<size_t>(1, static_cast<size_t>(nt) / 4);
+      max_w_entries = std::clamp<size_t>(250'000 / entry_div, 32'768, 250'000);
+      max_branch_entries =
+          std::clamp<size_t>(250'000 / entry_div, 32'768, 250'000);
+    }
+
     // Block-local U3->SO(3) and U4->SU(2)xSU(2) Wigner coupling caches
     // (explicit per-thread members, zero emulated-TLS overhead, cleared on
-    // block change and freed on parallel-region exit). The coefficients live
-    // in u3_vals / u4_vals and are referred to by index.
+    // block change and freed on parallel-region exit). Storing SharedCoeffs
+    // (16 B) instead of U3SO3/U4SU2SU2 wrappers (64 B) drops the unused 48 B
+    // NDIndex4 from every cached entry.
     using U3SO3Key = std::array<uint8_t, 9>;
-    using U3SO3Val =
-        decltype(u3::wigU3SO3db().get_U3SO3(0, 0, 0, 0, 0, 0, 0, 0, 0));
     using U4SU2SU2Key = std::array<uint8_t, 15>;
-    using U4SU2SU2Val = decltype(u4::wigU4SU2SU2db().get_U4SU2SU2(
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
     static constexpr uint32_t kNoCoeff = 0xFFFFFFFFu; // vanishing coefficient
     boost::unordered_flat_map<U3SO3Key, uint32_t, boost::hash<U3SO3Key>>
         u3so3_ids;
     boost::unordered_flat_map<U4SU2SU2Key, uint32_t, boost::hash<U4SU2SU2Key>>
         u4su2su2_ids;
-    std::vector<U3SO3Val> u3_vals;
-    std::vector<U4SU2SU2Val> u4_vals;
+    std::vector<utils::SharedCoeffs> u3_vals;
+    std::vector<utils::SharedCoeffs> u4_vals;
 
     // Components (terminal irrep irr; LL, SS, TT) between the bra and ket
     // label sets, numbered per block. Id 0 is a permanent sentinel for a
@@ -152,6 +185,8 @@ namespace U3xU4
     static constexpr uint32_t kEmptyComp = 0;
     boost::unordered_flat_map<CompKey, uint32_t, CompKeyHash> comp_map;
     std::vector<CEntry> c_entries{1};
+    std::vector<WActiveCol> c_cols_pool;
+    std::vector<double> c_data_pool;
 
     static uint64_t pack_component(const U3xU4::irrep& irr, int LL, int SS,
                                    int TT)
@@ -168,7 +203,7 @@ namespace U3xU4
     // Per-pair component vectors Y_c, stored at y_off[c] in y_buf (-1 when
     // component c has not been touched in the current pair).
     std::vector<double> y_buf;
-    std::vector<int64_t> y_off{-1};
+    std::vector<int32_t> y_off{-1};
     std::vector<uint32_t> y_touched;
 
     // Per-block branch cache key: fixes both the surviving component list
@@ -217,7 +252,6 @@ namespace U3xU4
     // Small-pq per-block folded W cache: WKey -> index in `w_entries` backed
     // by flat pools w_cols_pool / w_data_pool (0 = kEmptyWId sentinel).
     static constexpr uint32_t kEmptyWId = 0;
-    static constexpr size_t kMaxWCachedDoubles = 4'000'000; // ~32 MB cap
     boost::unordered_flat_map<WKey, uint32_t, WKeyHash> w_map;
     std::vector<WEntry> w_entries{1};
     std::vector<WActiveCol> w_cols_pool;
@@ -237,11 +271,29 @@ namespace U3xU4
     } stats;
 #endif
 
-    // Reusable scratch buffers for component builds and M > 1 GEMM output.
-    std::vector<int32_t> col_map;
-    std::vector<WActiveCol> touched_cols;
-    std::vector<double> c_buf;
+    // Reusable scratch buffers for single-column C builds and M > 1 GEMM output.
+    std::vector<double> c_col_scratch;
     std::vector<double> delta_buf;
+
+    void clear_c_and_branch()
+    {
+      comp_map.clear();
+      c_entries.resize(1);
+      c_cols_pool.clear();
+      c_data_pool.clear();
+      y_off.assign(1, -1);
+      branch_map.clear();
+      items.clear();
+      branch_items.resize(1);
+    }
+
+    void clear_w()
+    {
+      w_map.clear();
+      w_entries.resize(1);
+      w_cols_pool.clear();
+      w_data_pool.clear();
+    }
 
     void set_block(uint32_t blk)
     {
@@ -255,30 +307,59 @@ namespace U3xU4
         u4su2su2_ids.clear();
         u3_vals.clear();
         u4_vals.clear();
-        comp_map.clear();
-        c_entries.resize(1);
-        y_off.assign(1, -1);
-        branch_map.clear();
-        items.clear();
-        branch_items.resize(1);
-        w_map.clear();
-        w_entries.resize(1);
-        w_cols_pool.clear();
-        w_data_pool.clear();
+        clear_c_and_branch();
+        clear_w();
+
+        // Trim any outlier high-water capacity from an unusually large block.
+        if (c_data_pool.capacity() > max_c_doubles)
+        {
+          std::vector<double>().swap(c_data_pool);
+          std::vector<WActiveCol>().swap(c_cols_pool);
+        }
+        if (w_data_pool.capacity() > max_w_doubles)
+        {
+          std::vector<double>().swap(w_data_pool);
+          std::vector<WActiveCol>().swap(w_cols_pool);
+        }
+        if (y_buf.capacity() > 1'000'000) std::vector<double>().swap(y_buf);
+        if (delta_buf.capacity() > 1'000'000)
+          std::vector<double>().swap(delta_buf);
+
         cur_block = blk;
       }
     }
 
     // Evict small-pq W pool between tensors (never mid-tensor) so active
     // branch w_id handles stay valid through compute_RMEs_stream().
+    // Threshold at max_w_doubles / 2 prevents std::vector 2x doubling past cap.
     void maybe_evict_w()
     {
-      if (w_data_pool.size() > kMaxWCachedDoubles)
+      if (w_data_pool.size() >= max_w_doubles / 2 ||
+          w_map.size() >= max_w_entries)
       {
-        w_map.clear();
-        w_entries.resize(1);
-        w_cols_pool.clear();
-        w_data_pool.clear();
+        clear_w();
+        if (w_data_pool.capacity() > max_w_doubles)
+        {
+          std::vector<double>().swap(w_data_pool);
+          std::vector<WActiveCol>().swap(w_cols_pool);
+        }
+      }
+    }
+
+    // Evict component/branch caches cleanly between pairs (y_touched.empty()
+    // guarantees no c_id or b_id handles are live).
+    void maybe_evict_c()
+    {
+      assert(y_touched.empty());
+      if (c_data_pool.size() >= max_c_doubles / 2 ||
+          branch_map.size() >= max_branch_entries)
+      {
+        clear_c_and_branch();
+        if (c_data_pool.capacity() > max_c_doubles)
+        {
+          std::vector<double>().swap(c_data_pool);
+          std::vector<WActiveCol>().swap(c_cols_pool);
+        }
       }
     }
 
@@ -295,7 +376,7 @@ namespace U3xU4
                        static_cast<uint8_t>(i)};
       if (auto it = u3so3_ids.find(k); it != u3so3_ids.end())
         return it->second;
-      auto v = db.get_U3SO3(a, b, c, d, e, f, g, h, i);
+      auto v = db.get(a, b, c, d, e, f, g, h, i);
       uint32_t id = kNoCoeff;
       if (!v.empty())
       {
@@ -323,7 +404,7 @@ namespace U3xU4
                             static_cast<uint8_t>(o)};
       if (auto it = u4su2su2_ids.find(key); it != u4su2su2_ids.end())
         return it->second;
-      auto v = db.get_U4SU2SU2(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o);
+      auto v = db.get(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o);
       uint32_t id = kNoCoeff;
       if (!v.empty())
       {
@@ -365,12 +446,13 @@ namespace U3xU4
       stats.comps_built++;
 #endif
 
+      assert(bra_dim <= 65535 && ket_dim <= 65535);
       const size_t re = rhomax * etamax;
       const size_t K = kmax * zmax * re;
-      const size_t pq_size = bra_dim * ket_dim;
-      if (col_map.size() < pq_size) col_map.resize(pq_size, -1);
-      touched_cols.clear();
-      c_buf.clear();
+      if (c_col_scratch.size() < K) c_col_scratch.resize(K);
+
+      const uint32_t col_off = static_cast<uint32_t>(c_cols_pool.size());
+      const uint32_t data_off = static_cast<uint32_t>(c_data_pool.size());
 
       for (size_t bi = 0; bi < bra_labels.size(); ++bi)
       {
@@ -426,12 +508,10 @@ namespace U3xU4
           // row-major:
           const auto& U3 = u3_vals[u3_id];
           const auto& U4 = u4_vals[u4_id];
-          assert(U3.kappaAmax() == ket_kmax && U3.kappaBmax() == kmax &&
-                 U3.kappaCmax() == bra_kmax && U3.rhomax() == rhomax);
-          assert(U4.zetaAmax() == ket_zmax && U4.zetaBmax() == zmax &&
-                 U4.zetaCmax() == bra_zmax && U4.etamax() == etamax);
-          const double* c3_ptr = U3.data().data();
-          const double* c4_ptr = U4.data().data();
+          assert(U3.size() == ket_kmax * kmax * bra_kmax * rhomax);
+          assert(U4.size() == ket_zmax * zmax * bra_zmax * etamax);
+          const double* c3_ptr = U3.data();
+          const double* c4_ptr = U4.data();
           const size_t c3_s_bk = rhomax;
           const size_t c3_s_k = bra_kmax * c3_s_bk;
           const size_t c3_s_kk = kmax * c3_s_k;
@@ -453,21 +533,19 @@ namespace U3xU4
 
               for (size_t bra_z = 0; bra_z < bra_zmax; ++bra_z)
               {
-                const uint32_t p =
-                    static_cast<uint32_t>(bra_off + bra_k * bra_zmax + bra_z);
+                const uint16_t p =
+                    static_cast<uint16_t>(bra_off + bra_k * bra_zmax + bra_z);
                 for (size_t ket_z = 0; ket_z < ket_zmax; ++ket_z)
                 {
-                  const uint32_t q =
-                      static_cast<uint32_t>(ket_off + ket_k * ket_zmax + ket_z);
-                  const uint32_t pq = p * static_cast<uint32_t>(ket_dim) + q;
+                  const uint16_t q =
+                      static_cast<uint16_t>(ket_off + ket_k * ket_zmax + ket_z);
+                  const uint32_t pq = static_cast<uint32_t>(p) *
+                                          static_cast<uint32_t>(ket_dim) +
+                                      static_cast<uint32_t>(q);
 
-                  // (p, q) fixes the label pair, so the column is new here
-                  assert(col_map[pq] < 0);
-                  col_map[pq] = static_cast<int32_t>(touched_cols.size());
-                  touched_cols.push_back({p, q, pq});
-                  const size_t base = c_buf.size();
-                  c_buf.resize(base + K, 0.0);
-                  double* dst = c_buf.data() + base;
+                  double* dst = c_col_scratch.data();
+                  std::fill_n(dst, K, 0.0);
+                  bool nonzero = false;
 
                   for (size_t k = 0; k < kmax; ++k)
                   {
@@ -482,9 +560,22 @@ namespace U3xU4
                         const double c23 = cgcU2 * c3[k * c3_s_k + rho];
                         if (c23 == 0.0) continue;
                         for (size_t eta = 0; eta < etamax; ++eta)
-                          d_kz[rho * etamax + eta] = c23 * c4[eta];
+                        {
+                          const double val = c23 * c4[eta];
+                          if (val != 0.0)
+                          {
+                            d_kz[rho * etamax + eta] = val;
+                            nonzero = true;
+                          }
+                        }
                       }
                     }
+                  }
+
+                  if (nonzero)
+                  {
+                    c_cols_pool.push_back({p, q, pq});
+                    c_data_pool.insert(c_data_pool.end(), dst, dst + K);
                   }
                 }
               }
@@ -493,37 +584,21 @@ namespace U3xU4
         }
       }
 
-      // Compact non-zero active columns into a CEntry and reset col_map.
-      CEntry entry;
-      entry.kmax = kmax;
-      entry.zmax = zmax;
-      entry.rhomax = rhomax;
-      entry.etamax = etamax;
-      entry.K = K;
-      entry.cols.reserve(touched_cols.size());
-      entry.data.reserve(touched_cols.size() * K);
-      for (size_t c = 0; c < touched_cols.size(); ++c)
-      {
-        col_map[touched_cols[c].pq] = -1;
-        const double* src = c_buf.data() + c * K;
-        bool nonzero = false;
-        for (size_t i = 0; i < K; ++i)
-          if (src[i] != 0.0) { nonzero = true; break; }
-        if (nonzero)
-        {
-          entry.cols.push_back(touched_cols[c]);
-          entry.data.insert(entry.data.end(), src, src + K);
-        }
-      }
-
+      const uint32_t col_cnt =
+          static_cast<uint32_t>(c_cols_pool.size()) - col_off;
       uint32_t id = kEmptyComp;
-      if (!entry.cols.empty())
+      if (col_cnt > 0)
       {
 #ifdef SAM_ME_STATS
-        stats.c_cols += entry.cols.size();
+        stats.c_cols += col_cnt;
 #endif
         id = static_cast<uint32_t>(c_entries.size());
-        c_entries.push_back(std::move(entry));
+        c_entries.push_back({col_off, col_cnt, data_off,
+                             static_cast<uint32_t>(K),
+                             static_cast<uint16_t>(kmax),
+                             static_cast<uint16_t>(zmax),
+                             static_cast<uint16_t>(rhomax),
+                             static_cast<uint16_t>(etamax)});
         y_off.push_back(-1);
       }
 #ifdef SAM_ME_STATS
@@ -585,11 +660,13 @@ namespace U3xU4
           s_ptr = strengths.data();
 
         const CEntry& C = c_entries[c_id];
-        const size_t kz = C.kmax * C.zmax;
-        const size_t N_c = C.cols.size();
+        const size_t kz = static_cast<size_t>(C.kmax) * C.zmax;
+        const size_t N_c = C.col_cnt;
+        const WActiveCol* c_cols = c_cols_pool.data() + C.col_off;
+        const double* c_data = c_data_pool.data() + C.data_off;
         for (size_t ci = 0; ci < N_c; ++ci)
         {
-          const WActiveCol& ac = C.cols[ci];
+          const WActiveCol& ac = c_cols[ci];
           int32_t col = w_col_map[ac.pq];
           if (col < 0)
           {
@@ -599,7 +676,7 @@ namespace U3xU4
             w_buf.resize(w_buf.size() + K, 0.0);
           }
           double* dst = w_buf.data() + static_cast<size_t>(col) * K;
-          const double* c_row = C.data.data() + ci * C.K;
+          const double* c_row = c_data + ci * C.K;
           for (size_t a0 = 0; a0 < tensor_amax; ++a0)
           {
             const double* s_a = s_ptr + a0 * kz;
@@ -667,7 +744,8 @@ namespace U3xU4
 
       if (y_off[c_id] < 0)
       {
-        y_off[c_id] = static_cast<int64_t>(y_buf.size());
+        assert(y_buf.size() <= static_cast<size_t>(INT32_MAX));
+        y_off[c_id] = static_cast<int32_t>(y_buf.size());
         y_buf.resize(y_buf.size() + M * Kc, 0.0);
         y_touched.push_back(c_id);
       }
@@ -732,9 +810,10 @@ namespace U3xU4
       for (const uint32_t c_id : y_touched)
       {
         const CEntry& C = c_entries[c_id];
-        accumulate_block(y_buf.data() + y_off[c_id], C.K, C.cols.data(),
-                         C.data.data(), C.cols.size(), bra_amax, bra_dim,
-                         ket_amax, ket_dim, MEs);
+        accumulate_block(y_buf.data() + y_off[c_id], C.K,
+                         c_cols_pool.data() + C.col_off,
+                         c_data_pool.data() + C.data_off, C.col_cnt,
+                         bra_amax, bra_dim, ket_amax, ket_dim, MEs);
         y_off[c_id] = -1;
       }
       y_touched.clear();
@@ -875,15 +954,30 @@ namespace U3xU4
 
   // Deduplicate basis.decomposition() tables into compact uint32_t IDs so the
   // block-local component key stays exact even under per-hw SS/TT truncations.
+  // Keyed by pointer so distinct label vectors are never copied.
   inline std::vector<uint32_t>
   make_label_ids(const std::vector<std::vector<std::array<int, 6>>>& lbls)
   {
-    boost::unordered_flat_map<std::vector<std::array<int, 6>>, uint32_t,
-                              boost::hash<std::vector<std::array<int, 6>>>> seen;
+    using LblVec = std::vector<std::array<int, 6>>;
+    struct PtrHash
+    {
+      size_t operator()(const LblVec* p) const noexcept
+      {
+        return boost::hash<LblVec>{}(*p);
+      }
+    };
+    struct PtrEq
+    {
+      bool operator()(const LblVec* a, const LblVec* b) const noexcept
+      {
+        return a == b || *a == *b;
+      }
+    };
+    boost::unordered_flat_map<const LblVec*, uint32_t, PtrHash, PtrEq> seen;
     std::vector<uint32_t> ids(lbls.size());
     for (size_t id = 0; id < lbls.size(); ++id)
     {
-      auto [it, _] = seen.emplace(lbls[id], static_cast<uint32_t>(seen.size()));
+      auto [it, _] = seen.emplace(&lbls[id], static_cast<uint32_t>(seen.size()));
       ids[id] = it->second;
     }
     return ids;
@@ -896,11 +990,11 @@ namespace U3xU4
   // tensor components before compute_RMEs_stream() (branches whose components
   // all vanish skip RME evaluation), the RME stream sums the branches into
   // the component vectors Y_c, and Y_c * C_c^T is added to MEs at the end.
-  template <typename TensorType, class LabelsVec,
+  template <typename TensorType, class TensorIdRange, class LabelsVec,
             class CGCs, class Racah9, class U3DB, class U4DB>
   inline void accumulate_pair_tensors(
       const std::vector<TensorType>& tensors,
-      const std::vector<size_t>& tensors2,
+      const TensorIdRange& tensors2,
       const TensorShellInfo& tensor_shell_info,
       uint8_t max_first_shell,
       const ManyNucleonBasis::Irrep& ubra,
@@ -925,6 +1019,7 @@ namespace U3xU4
   {
     const size_t n_omega = ubra.omega.size();
     assert(w_cache.y_touched.empty());
+    w_cache.maybe_evict_c();
 
     // Small-column path: fold strengths into a compact flat-pool WEntry per
     // branch (built from CEntry) and stream MEs += phase * R * W^T directly.

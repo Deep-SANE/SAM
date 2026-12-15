@@ -1,39 +1,37 @@
 #include <ranges>
 
 #include <OperatorJT.h>
+#include <U3xU4MultiShellTensorsME_helpers.h>
 
 namespace JT
 {
   // Expectation value
   using Col_t = Eigen::MatrixXd::ColXpr;
-  // within a single basis (default: block-distributed symmetric CSR + vec-mat-
-  // vec, MPI scalar reduce); users can pass multiple eigenstate pairs
+  // within a single basis: matrix-free streaming quadratic form (accumulates
+  // bra^T * MEs * ket per block without allocating or finalizing a CSRMatrix,
+  // with MPI block distribution and MPI_Allreduce). Users can pass multiple
+  // eigenstate pairs.
   std::vector<double> Operator::expectationValue(
     const U3xU4::ManyNucleonBasis& basis,
     const std::vector<std::pair<Col_t, Col_t>>& states)
   {
-    std::vector<double> res;
-    res.reserve(states.size());
+    if (states.empty()) return {};
 
-    auto dim = basis.dim();
-
-    auto mat = matrix_CSR(basis);
-
-    for (auto& [bra, ket] : states)
+    [[maybe_unused]] const auto dim = basis.dim();
+    std::vector<U3xU4::QuadraticFormPair> qpairs;
+    qpairs.reserve(states.size());
+    for (const auto& [bra, ket] : states)
     {
       assert(bra.size() == static_cast<Eigen::Index>(dim));
       assert(ket.size() == static_cast<Eigen::Index>(dim));
-
-      // contiguous copies for the (symmetric) vec-mat-vec
-      Eigen::VectorXd bv = bra;
-      Eigen::VectorXd kv = ket;
-
-      double val = mat.quadratic_form(bv.data(), kv.data());
-#ifdef USE_MPI
-      MPI_Allreduce(MPI_IN_PLACE, &val, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-#endif
-      res.push_back(val);
+      static_assert(Col_t::InnerStrideAtCompileTime == 1,
+                    "Eigen::MatrixXd::ColXpr must be column-contiguous");
+      qpairs.push_back({bra.data(), ket.data()});
     }
+
+    auto tensors = expand();
+    std::vector<double> res = U3xU4::MatrixElements_QuadraticForm_move(
+        std::move(tensors), basis, gelfand_labels_, qpairs);
 
     if (name_ == "M1")
     {
@@ -232,51 +230,47 @@ namespace JT
     return res;
   }
 
-  // transition between two bases, default CSR path: build the block-distributed
-  // rectangular CSR and evaluate bra^T M ket as a single-pass vec-mat-vec
-  // (CSRMatrix::quadratic_form) with the per-rank partial scalar reduced via
-  // MPI. Never materializes the full matrix on any rank -- the memory-lean path
-  // for 2-body two-basis operators.
+  // transition between two bases: matrix-free streaming quadratic form
+  // (accumulates bra^T * MEs * ket per block without allocating or finalizing
+  // a rectangular CSRMatrix, with MPI block distribution and MPI_Allreduce).
   std::vector<double> Operator::expectationValue(
     const U3xU4::ManyNucleonBasis& bras, const U3xU4::ManyNucleonBasis& kets,
     const std::vector<std::pair<Col_t, Col_t>>& states)
   {
-    std::vector<double> res;
-    res.reserve(states.size());
+    if (states.empty()) return {};
 
-    auto bras_dim = bras.dim();
-    auto kets_dim = kets.dim();
+    [[maybe_unused]] const auto bras_dim = bras.dim();
+    [[maybe_unused]] const auto kets_dim = kets.dim();
 
-    // GamowTellerPlus (2B) comes back transposed, in (kets x bras) layout
-    // (see matrix_CSR). Swap the bra/ket roles in the vec-mat-vec so we still
-    // evaluate the requested operator without transposing the matrix.
+    // GamowTellerPlus (2B) = (GamowTellerMinus)^T; swap the bases and bra/ket
+    // vectors so we stream Minus directly in (kets x bras) layout.
     const bool swap = (name_ == "GamowTellerPlus_2B_N3LO_EM500_bare");
 
-    auto mat = matrix_CSR(bras, kets);
-
-    for (auto& [bra, ket] : states)
+    std::vector<U3xU4::QuadraticFormPair> qpairs;
+    qpairs.reserve(states.size());
+    for (const auto& [bra, ket] : states)
     {
       assert(bra.size() == static_cast<Eigen::Index>(bras_dim));
       assert(ket.size() == static_cast<Eigen::Index>(kets_dim));
-
-      // contiguous copies for the SpMV
-      Eigen::VectorXd bv = bra;
-      Eigen::VectorXd kv = ket;
-
-      // left^T * M * right, local partial when block-distributed.
-      //   normal: M is (bras x kets) -> left = bra (nrows), right = ket (ncols)
-      //   swap:   M is (kets x bras) -> left = ket (nrows), right = bra (ncols)
-      double val = swap
-        ? mat.quadratic_form(kv.data(), bv.data())
-        : mat.quadratic_form(bv.data(), kv.data());
-
-#ifdef USE_MPI
-      MPI_Allreduce(MPI_IN_PLACE, &val, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-#endif
-      res.push_back(val);
+      static_assert(Col_t::InnerStrideAtCompileTime == 1,
+                    "Eigen::MatrixXd::ColXpr must be column-contiguous");
+      if (swap)
+        qpairs.push_back({ket.data(), bra.data()});
+      else
+        qpairs.push_back({bra.data(), ket.data()});
     }
 
-    return res;
+    if (swap)
+    {
+      JT::Operator op_temp("GamowTellerMinus_2B_N3LO_EM500_bare",
+                           N_, Z_, hw_, Nmax_, HO_labels_, gelfand_labels_);
+      auto tensors = op_temp.expand();
+      return U3xU4::MatrixElements_QuadraticForm_move(
+          std::move(tensors), kets, bras, gelfand_labels_, qpairs);
+    }
+    auto tensors = expand();
+    return U3xU4::MatrixElements_QuadraticForm_move(
+        std::move(tensors), bras, kets, gelfand_labels_, qpairs);
   }
 
   // transition between two bases, dense Eigen matrix; users can pass multiple

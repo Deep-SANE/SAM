@@ -46,6 +46,25 @@ namespace utils
 {
   // ── Eigen sparse matrix and eigen solutions (moved from u3lib) ────────────
 
+  // O(nnz) symmetry check with O(1) extra memory (replaces check_symmetric,
+  // which densified SA into an O(dim^2) Eigen::MatrixXd).
+  inline bool is_sparse_symmetric(const Eigen::SparseMatrix<double>& mat,
+                                  double tol = 1e-4)
+  {
+    if (mat.rows() != mat.cols()) return false;
+    for (Eigen::Index k = 0; k < mat.outerSize(); ++k)
+    {
+      for (Eigen::SparseMatrix<double>::InnerIterator it(mat, k); it; ++it)
+      {
+        const Eigen::Index r = it.row();
+        const Eigen::Index c = it.col();
+        if (r == c) continue;
+        if (std::fabs(it.value() - mat.coeff(c, r)) > tol) return false;
+      }
+    }
+    return true;
+  }
+
   // write Eigen::SparseMatrix<double> to binary file
   inline void writeEigenSparse(const std::string& filename,
                    const Eigen::SparseMatrix<double>& mat,
@@ -65,7 +84,7 @@ namespace utils
 
     if (rows == cols) // symmetric case
     {
-      assert(check_symmetric(mat));
+      assert(is_sparse_symmetric(mat));
 
       // Count number of nonzero elements above threshold
       size_t nnz = 0;
@@ -229,7 +248,7 @@ namespace utils
       }
 
     std::cout << "Finish reading eigen solutions from binary file" << std::endl;
-    return std::make_pair(evals, evecs);
+    return std::make_pair(std::move(evals), std::move(evecs));
   }
 
 
@@ -315,9 +334,7 @@ namespace utils
     if (!in || nrows < 0 || ncols < 0 || symmetric > 1)
       throw std::runtime_error("Not a valid CSR matrix file: " + filename);
 
-    CSRMatrix mat(nrows, ncols);
-    mat.rows.clear(); // per-row build buffers are not needed
-    mat.rows.shrink_to_fit();
+    CSRMatrix mat(nrows, ncols, /*alloc_rows=*/false);
 
     mat.row_ptr.resize(nrows + 1);
     mat.col_idx.resize(nnz);

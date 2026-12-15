@@ -2,6 +2,7 @@
 
 #include <OperatorJT.h>
 #include <DataDirectory.h>
+#include <U3xU4MultiShellTensorsME_helpers.h>
 
 namespace JT
 {
@@ -174,9 +175,9 @@ namespace JT
   utils::CSRMatrix
   Operator::matrix_CSR(const U3xU4::ManyNucleonBasis& basis)
   {
-    // auto tensors = expand_old();
     auto tensors = expand();
-    return U3xU4::MatrixElements_CSR(tensors, basis, gelfand_labels_);
+    return U3xU4::MatrixElements_CSR_move(std::move(tensors), basis,
+                                          gelfand_labels_);
   }
 
   Eigen::SparseMatrix<double> 
@@ -225,12 +226,14 @@ namespace JT
       JT::Operator op_temp("GamowTellerMinus_2B_N3LO_EM500_bare",
                            N_, Z_, hw_, Nmax_, HO_labels_, gelfand_labels_);
       auto tensors = op_temp.expand();
-      return U3xU4::MatrixElements_CSR(tensors, kets, bras, gelfand_labels_);
+      return U3xU4::MatrixElements_CSR_move(std::move(tensors), kets, bras,
+                                            gelfand_labels_);
     }
     else
     {
       auto tensors = expand();
-      return U3xU4::MatrixElements_CSR(tensors, bras, kets, gelfand_labels_);
+      return U3xU4::MatrixElements_CSR_move(std::move(tensors), bras, kets,
+                                            gelfand_labels_);
     }
   }
 

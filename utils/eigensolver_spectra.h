@@ -3,7 +3,9 @@
 #include "matrix.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -41,25 +43,29 @@ namespace utils
 
     int ncv = std::min((int)n, std::max(3*nev + 20, 2*nev + 10));
 
-    Spectra::SparseSymMatProd<double> op(EA);
-    Spectra::SymEigsSolver<Spectra::SparseSymMatProd<double>> eigs(op, nev, ncv);
+    std::vector<double> evals_vec;
+    Eigen::MatrixXd evecs_mat;
+    int nconv = 0;
+    {
+      Spectra::SparseSymMatProd<double> op(EA);
+      Spectra::SymEigsSolver<Spectra::SparseSymMatProd<double>> eigs(op, nev, ncv);
 
-    eigs.init();
-    int nconv = eigs.compute(Spectra::SortRule::SmallestAlge, 
-                             10000,   // max iterations
-                             tol);
+      eigs.init();
+      nconv = eigs.compute(Spectra::SortRule::SmallestAlge,
+                           10000,   // max iterations
+                           tol);
 
-    if (eigs.info() != Spectra::CompInfo::Successful)
-      throw std::runtime_error("Spectra eigensolver did not converge");
+      if (eigs.info() != Spectra::CompInfo::Successful)
+        throw std::runtime_error("Spectra eigensolver did not converge");
 
-    Eigen::VectorXd evals = eigs.eigenvalues();
-    Eigen::MatrixXd evecs = eigs.eigenvectors();
-
-    std::vector<double> evals_vec(evals.data(), evals.data() + nconv);
-    Eigen::MatrixXd evecs_mat = evecs.leftCols(nconv);
+      Eigen::VectorXd evals = eigs.eigenvalues();
+      evals_vec.assign(evals.data(), evals.data() + nconv);
+      evecs_mat = eigs.eigenvectors(nconv);
+    }
 
     std::reverse(evals_vec.begin(), evals_vec.end());
-    evecs_mat = evecs_mat.rowwise().reverse().eval();
+    for (int j = 0; j < nconv / 2; ++j)
+      evecs_mat.col(j).swap(evecs_mat.col(nconv - 1 - j));
 
     std::cout << "Finish diagonalizing" << std::endl;
 
@@ -69,7 +75,8 @@ namespace utils
   inline auto eigensolver_symmetric_spectra(const utils::CSRMatrix& EA,
                                             int nev,
                                             double tol = 1e-10,
-                                            int iter = 100000)
+                                            int iter = 100000,
+                                            bool bcast_evecs = true)
   {
 #ifdef USE_MPI
     int mpi_rank = 0, mpi_size = 1;
@@ -150,40 +157,56 @@ namespace utils
               }
             }
 
-            std::vector<double> buf(y_out, y_out + dim_);
-            MPI_Allreduce(MPI_IN_PLACE, buf.data(), dim_, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-            std::copy(buf.begin(), buf.end(), y_out);
+            MPI_Allreduce(MPI_IN_PLACE, y_out, dim_, MPI_DOUBLE, MPI_SUM,
+                          MPI_COMM_WORLD);
           }
         };
 
-        CSRMatProd_rank0 op(EA);
-        Spectra::SymEigsSolver<CSRMatProd_rank0> eigs(op, nev, ncv);
+        int nconv = 0;
+        {
+          CSRMatProd_rank0 op(EA);
+          Spectra::SymEigsSolver<CSRMatProd_rank0> eigs(op, nev, ncv);
 
-        Eigen::VectorXd start_v = Eigen::VectorXd::Ones(n);
-        start_v.normalize();
-        eigs.init(start_v.data());
+          {
+            Eigen::VectorXd start_v = Eigen::VectorXd::Ones(n);
+            start_v.normalize();
+            eigs.init(start_v.data());
+          }
 
-        int nconv = eigs.compute(Spectra::SortRule::SmallestAlge, iter, tol);
+          nconv = eigs.compute(Spectra::SortRule::SmallestAlge, iter, tol);
 
-        int done = 1;
-        MPI_Bcast(&done, 1, MPI_INT, 0, MPI_COMM_WORLD);
+          int done = 1;
+          MPI_Bcast(&done, 1, MPI_INT, 0, MPI_COMM_WORLD);
 
-        int nconv_sig = (eigs.info() == Spectra::CompInfo::Successful) ? nconv : -1;
-        MPI_Bcast(&nconv_sig, 1, MPI_INT, 0, MPI_COMM_WORLD);
+          int nconv_sig =
+              (eigs.info() == Spectra::CompInfo::Successful) ? nconv : -1;
+          MPI_Bcast(&nconv_sig, 1, MPI_INT, 0, MPI_COMM_WORLD);
 
-        if (nconv_sig < 0)
-          throw std::runtime_error("Spectra eigensolver did not converge");
+          if (nconv_sig < 0)
+            throw std::runtime_error("Spectra eigensolver did not converge");
 
-        Eigen::VectorXd evals = eigs.eigenvalues();
-        Eigen::MatrixXd evecs = eigs.eigenvectors();
+          Eigen::VectorXd evals = eigs.eigenvalues();
+          evals_vec.assign(evals.data(), evals.data() + nconv);
+          evecs_mat = eigs.eigenvectors(nconv);
+        }
 
-        evals_vec.assign(evals.data(), evals.data() + nconv);
-        evecs_mat = evecs.leftCols(nconv);
         std::reverse(evals_vec.begin(), evals_vec.end());
-        evecs_mat = evecs_mat.rowwise().reverse().eval();
+        for (int j = 0; j < nconv / 2; ++j)
+          evecs_mat.col(j).swap(evecs_mat.col(nconv - 1 - j));
 
-        MPI_Bcast(evals_vec.data(), nconv,     MPI_DOUBLE, 0, MPI_COMM_WORLD);
-        MPI_Bcast(evecs_mat.data(), n * nconv, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        MPI_Bcast(evals_vec.data(), nconv, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        if (bcast_evecs)
+        {
+          if (static_cast<int64_t>(n) * nconv <= std::numeric_limits<int>::max())
+          {
+            MPI_Bcast(evecs_mat.data(), n * nconv, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+          }
+          else
+          {
+            for (int c = 0; c < nconv; ++c)
+              MPI_Bcast(evecs_mat.col(c).data(), n, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+          }
+        }
       }
       else
       {
@@ -234,34 +257,54 @@ namespace utils
           throw std::runtime_error("Spectra eigensolver did not converge");
 
         evals_vec.resize(nconv_sig);
-        evecs_mat.resize(n, nconv_sig);
-        MPI_Bcast(evals_vec.data(), nconv_sig,     MPI_DOUBLE, 0, MPI_COMM_WORLD);
-        MPI_Bcast(evecs_mat.data(), n * nconv_sig, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        MPI_Bcast(evals_vec.data(), nconv_sig, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        if (bcast_evecs)
+        {
+          evecs_mat.resize(n, nconv_sig);
+          if (static_cast<int64_t>(n) * nconv_sig <=
+              std::numeric_limits<int>::max())
+          {
+            MPI_Bcast(evecs_mat.data(), n * nconv_sig, MPI_DOUBLE, 0,
+                      MPI_COMM_WORLD);
+          }
+          else
+          {
+            for (int c = 0; c < nconv_sig; ++c)
+              MPI_Bcast(evecs_mat.col(c).data(), n, MPI_DOUBLE, 0,
+                        MPI_COMM_WORLD);
+          }
+        }
       }
     }
     else
 #endif
     {
       // ── Serial / single-rank path ────────────────────────────────────────
-      utils::CSRMatProd op(EA);
-      Spectra::SymEigsSolver<utils::CSRMatProd> eigs(op, nev, ncv);
+      (void)bcast_evecs;
+      int nconv = 0;
+      {
+        utils::CSRMatProd op(EA);
+        Spectra::SymEigsSolver<utils::CSRMatProd> eigs(op, nev, ncv);
 
-      Eigen::VectorXd start_v = Eigen::VectorXd::Ones(n);
-      start_v.normalize();
-      eigs.init(start_v.data());
+        {
+          Eigen::VectorXd start_v = Eigen::VectorXd::Ones(n);
+          start_v.normalize();
+          eigs.init(start_v.data());
+        }
 
-      int nconv = eigs.compute(Spectra::SortRule::SmallestAlge, iter, tol);
+        nconv = eigs.compute(Spectra::SortRule::SmallestAlge, iter, tol);
 
-      if (eigs.info() != Spectra::CompInfo::Successful)
-        throw std::runtime_error("Spectra eigensolver did not converge");
+        if (eigs.info() != Spectra::CompInfo::Successful)
+          throw std::runtime_error("Spectra eigensolver did not converge");
 
-      Eigen::VectorXd evals = eigs.eigenvalues();
-      Eigen::MatrixXd evecs = eigs.eigenvectors();
+        Eigen::VectorXd evals = eigs.eigenvalues();
+        evals_vec.assign(evals.data(), evals.data() + nconv);
+        evecs_mat = eigs.eigenvectors(nconv);
+      }
 
-      evals_vec.assign(evals.data(), evals.data() + nconv);
-      evecs_mat = evecs.leftCols(nconv);
       std::reverse(evals_vec.begin(), evals_vec.end());
-      evecs_mat = evecs_mat.rowwise().reverse().eval();
+      for (int j = 0; j < nconv / 2; ++j)
+        evecs_mat.col(j).swap(evecs_mat.col(nconv - 1 - j));
     }
 
 #ifdef USE_MPI
