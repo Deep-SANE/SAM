@@ -12,13 +12,13 @@ namespace U3xU4
     if (x.ads_ > 0)
     {
       s << static_cast<int>(x.ads_) << "ads ";
-      for (const auto& ad : x.Omega_ads_) s << ad << " ";
+      for (const auto& ad : x.Omega_ads()) s << ad << " ";
       if (x.ats_ > 0) s << "x ";
     }
     if (x.ats_ > 0)
     {
       s << static_cast<int>(x.ats_) << "ats ";
-      for (const auto& at : x.Omega_ats_) s << at << " ";
+      for (const auto& at : x.Omega_ats()) s << at << " ";
     }
     s << "] rho0max" << x.rho0max() << " eta0max" << x.eta0max() << x.T();
     return s;
@@ -30,8 +30,8 @@ namespace U3xU4
     utils::writeBinary(s, ads_);
     utils::writeBinary(s, ats_);
 
-    for (const auto& ir : Omega_ads_) ir.writeBinary(s);
-    for (const auto& ir : Omega_ats_) ir.writeBinary(s);
+    for (const auto& ir : Omega_ads()) ir.writeBinary(s);
+    for (const auto& ir : Omega_ats()) ir.writeBinary(s);
   }
 
   void SingleShellTensor::readBinary(std::istream& s)
@@ -40,29 +40,33 @@ namespace U3xU4
     utils::readBinary(s, ads_);
     utils::readBinary(s, ats_);
 
-    Omega_ads_.resize(std::max(0, static_cast<int>(ads_) - 1));
-    for (auto& ir : Omega_ads_) ir.readBinary(s);
+    n_omega_ads_ =
+        static_cast<uint8_t>(std::max(0, static_cast<int>(ads_) - 1));
+    assert(n_omega_ads_ <= 2);
+    Omega_ads_.fill(U3xU4::irrep{});
+    for (uint8_t k = 0; k < n_omega_ads_; ++k) Omega_ads_[k].readBinary(s);
 
-    Omega_ats_.resize(std::max(0, static_cast<int>(ats_) - 1));
-    for (auto& ir : Omega_ats_) ir.readBinary(s);
-
-    if (!identity()) set_filename();
+    n_omega_ats_ =
+        static_cast<uint8_t>(std::max(0, static_cast<int>(ats_) - 1));
+    assert(n_omega_ats_ <= 2);
+    Omega_ats_.fill(U3xU4::irrep{});
+    for (uint8_t k = 0; k < n_omega_ats_; ++k) Omega_ats_[k].readBinary(s);
   }
 
-  void SingleShellTensor::set_filename() const
+  std::string SingleShellTensor::filename() const
   {
     using std::to_string;
 
     std::string shell = "n" + to_string(U3xU4::GammaElement::shell());
 
     std::string ads = "_" + to_string(num_ads()) + "ads";
-    for (const auto& Omega : Omega_ads_)
+    for (const auto& Omega : Omega_ads())
       ads += "_" + to_string(Omega.lam()) + "-" + to_string(Omega.mu()) + "-" +
                to_string(Omega.P1()) + "-" + to_string(Omega.P2()) + "-" +
                to_string(Omega.P3());
 
     std::string ats = "_" + to_string(num_ats()) + "ats";
-    for (const auto& Omega : Omega_ats_)
+    for (const auto& Omega : Omega_ats())
       ats += "_" + to_string(Omega.lam()) + "-" + to_string(Omega.mu()) + "-" +
                to_string(Omega.P1()) + "-" + to_string(Omega.P2()) + "-" +
                to_string(Omega.P3());
@@ -72,7 +76,7 @@ namespace U3xU4
                       "-" + to_string(P1()) + "-" + to_string(P2()) + "-" +
                       to_string(P3());
 
-    filename_ = shell + ads + ats + irr + ".bin";
+    return shell + ads + ats + irr + ".bin";
   }
 
   std::ostream& operator<<(std::ostream& s, const SingleShellTensor_gelfand& x)

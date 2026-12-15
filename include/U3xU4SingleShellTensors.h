@@ -2,6 +2,9 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
+#include <span>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <variant>
@@ -29,6 +32,49 @@ namespace U3xU4
 {
   ////// PRODUCT OF CREATION AND ANNIHILATION OPERATORS/TENSORS ///////
 
+  // Compact 32-byte structural key uniquely identifying a SingleShellTensor's
+  // RME file (1-to-1 with SingleShellTensor::filename(), zero heap allocation).
+  struct SingleShellTensorKey
+  {
+    std::array<uint64_t, 4> w{};
+
+    bool operator==(const SingleShellTensorKey&) const = default;
+  };
+
+  struct SingleShellTensorKeyHash
+  {
+    size_t operator()(const SingleShellTensorKey& k) const noexcept
+    {
+      auto mix = [](uint64_t x) noexcept {
+        x ^= x >> 30;
+        x *= 0xbf58476d1ce4e5b9ULL;
+        x ^= x >> 27;
+        x *= 0x94d049bb133111ebULL;
+        x ^= x >> 31;
+        return x;
+      };
+      uint64_t h = mix(k.w[0]);
+      h = mix(h ^ (k.w[1] + 0x9e3779b97f4a7c15ULL));
+      h = mix(h ^ (k.w[2] + 0x9e3779b97f4a7c15ULL));
+      return static_cast<size_t>(mix(h ^ (k.w[3] + 0x9e3779b97f4a7c15ULL)));
+    }
+  };
+
+  // Flat Gelfand expansion for SingleShellTensor::RME() (avoids per-term
+  // Eigen::RowVectorXd and vector<ad_gelfand/at_gelfand> heap allocations).
+  struct GelfandExpansionFlat
+  {
+    std::vector<double> coeffs; // nrows * ncols, row-major
+    std::vector<uint8_t> ad_rc; // nrows * num_ads * 2 : (r, c) pairs
+    std::vector<uint8_t> a_rc;  // nrows * num_ats * 2 : (r, c) pairs
+    size_t ncols = 0;
+    uint8_t num_ads = 0;
+    uint8_t num_ats = 0;
+
+    size_t rows() const { return ncols ? coeffs.size() / ncols : 0; }
+    const double* coeff_row(size_t t) const { return coeffs.data() + t * ncols; }
+  };
+
   /* Class for holding single-shell tensors, which are coupled products
      of ad's and at's. It can have up to 3 ad's and 3 at's
      Tensor components are not specified
@@ -36,29 +82,31 @@ namespace U3xU4
   class SingleShellTensor : public U3xU4::GammaElement
   {
   private:
-    // coupled tensor characters
-    // 0 element for ad
+    // coupled tensor characters (at most 2 elements: up to 3 ad's / 3 at's)
+    // 0 element for ad/at
     // 1 element for [ad x ad](U3 x U4)
     // 2 elements for [[ad x ad](U3 x U4) x ad](U3_1 x U4_1)
-    U3xU4::irreps Omega_ads_;
-    // number of ad's
-    uint8_t ads_;
-
-    // coupled tensor characters
-    // 0 element for at
-    // 1 element for [at x at](U3 x U4)
-    // 2 elements for [[at x at](U3 x U4) x at](U3_2 x U4_2)
-    U3xU4::irreps Omega_ats_;
-    // number of at's
-    uint8_t ats_;
+    std::array<U3xU4::irrep, 2> Omega_ads_{};
+    std::array<U3xU4::irrep, 2> Omega_ats_{};
+    uint8_t ads_ = 0;         // number of ad's
+    uint8_t ats_ = 0;         // number of at's
+    uint8_t n_omega_ads_ = 0; // active count in Omega_ads_ (<= 2)
+    uint8_t n_omega_ats_ = 0; // active count in Omega_ats_ (<= 2)
 
     // final tensor coupling stored in GammaElement base class
 
-    // name of binary file that stores RMEs; eagerly set for non-identity
-    // tensors in constructors and readBinary(), and computed lazily if ever
-    // queried on an identity tensor (which never reads an RME file)
-    mutable std::optional<std::string> filename_;
-    void set_filename() const;
+    void assign_omegas(std::span<const U3xU4::irrep> o_ads,
+                       std::span<const U3xU4::irrep> o_ats)
+    {
+      assert(o_ads.size() <= 2);
+      assert(o_ats.size() <= 2);
+      n_omega_ads_ = static_cast<uint8_t>(o_ads.size());
+      n_omega_ats_ = static_cast<uint8_t>(o_ats.size());
+      Omega_ads_.fill(U3xU4::irrep{});
+      Omega_ats_.fill(U3xU4::irrep{});
+      for (uint8_t k = 0; k < n_omega_ads_; ++k) Omega_ads_[k] = o_ads[k];
+      for (uint8_t k = 0; k < n_omega_ats_; ++k) Omega_ats_[k] = o_ats[k];
+    }
 
   public:
     // Constructor
@@ -69,33 +117,37 @@ namespace U3xU4
                       utils::UInt8 ads, utils::UInt8 ats,
                       const U3xU4::irreps& Omega_ads,
                       const U3xU4::irreps& Omega_ats,
-                      const U3xU4::irrep& T, 
+                      const U3xU4::irrep& T,
                       utils::UInt8 rho0max, utils::UInt8 eta0max)
         : U3xU4::GammaElement(n, rho0max, T.u3(), eta0max, T.u4()),
           ads_(ads),
-          ats_(ats),
-          Omega_ads_(Omega_ads),
-          Omega_ats_(Omega_ats)
+          ats_(ats)
     {
-      if (!identity()) set_filename();
+      assign_omegas(Omega_ads, Omega_ats);
     }
 
     // comparison:
-    // auto operator<=>(const SingleShellTensor&) const = default;
     bool operator==(const SingleShellTensor& other) const
     {
       return ads_ == other.ads_ &&
              ats_ == other.ats_ &&
+             n_omega_ads_ == other.n_omega_ads_ &&
+             n_omega_ats_ == other.n_omega_ats_ &&
              Omega_ads_ == other.Omega_ads_ &&
              Omega_ats_ == other.Omega_ats_ &&
              static_cast<const U3xU4::GammaElement&>(*this) ==
              static_cast<const U3xU4::GammaElement&>(other);
-      // filename_ intentionally ignored
     }
 
     // Getters
-    const auto& Omega_ads() const { return Omega_ads_; }
-    const auto& Omega_ats() const { return Omega_ats_; }
+    std::span<const U3xU4::irrep> Omega_ads() const
+    {
+      return {Omega_ads_.data(), n_omega_ads_};
+    }
+    std::span<const U3xU4::irrep> Omega_ats() const
+    {
+      return {Omega_ats_.data(), n_omega_ats_};
+    }
 
     // Get the number of ad's
     int num_ads() const { return static_cast<int>(ads_); }
@@ -114,6 +166,45 @@ namespace U3xU4
     int rho0max() const { return rhomax(); }
     int eta0max() const { return etamax(); }
 
+    // Compact 32-byte POD key matching filename() 1-to-1
+    SingleShellTensorKey structural_key() const noexcept
+    {
+      uint8_t b[32]{};
+      b[0] = static_cast<uint8_t>(shell());
+      b[1] = ads_;
+      b[2] = ats_;
+      b[3] = n_omega_ads_;
+      b[4] = n_omega_ats_;
+      b[5] = static_cast<uint8_t>(rho0max());
+      b[6] = static_cast<uint8_t>(eta0max());
+      b[7] = static_cast<uint8_t>(lam());
+      b[8] = static_cast<uint8_t>(mu());
+      b[9] = static_cast<uint8_t>(P1());
+      b[10] = static_cast<uint8_t>(P2());
+      b[11] = static_cast<uint8_t>(P3());
+      for (uint8_t k = 0; k < n_omega_ads_; ++k)
+      {
+        const size_t o = 12 + static_cast<size_t>(k) * 5;
+        b[o + 0] = static_cast<uint8_t>(Omega_ads_[k].lam());
+        b[o + 1] = static_cast<uint8_t>(Omega_ads_[k].mu());
+        b[o + 2] = static_cast<uint8_t>(Omega_ads_[k].P1());
+        b[o + 3] = static_cast<uint8_t>(Omega_ads_[k].P2());
+        b[o + 4] = static_cast<uint8_t>(Omega_ads_[k].P3());
+      }
+      for (uint8_t k = 0; k < n_omega_ats_; ++k)
+      {
+        const size_t o = 22 + static_cast<size_t>(k) * 5;
+        b[o + 0] = static_cast<uint8_t>(Omega_ats_[k].lam());
+        b[o + 1] = static_cast<uint8_t>(Omega_ats_[k].mu());
+        b[o + 2] = static_cast<uint8_t>(Omega_ats_[k].P1());
+        b[o + 3] = static_cast<uint8_t>(Omega_ats_[k].P2());
+        b[o + 4] = static_cast<uint8_t>(Omega_ats_[k].P3());
+      }
+      SingleShellTensorKey key;
+      std::memcpy(key.w.data(), b, 32);
+      return key;
+    }
+
     // Print
     friend std::ostream& operator<<(std::ostream& s, const SingleShellTensor& x);
 
@@ -123,12 +214,8 @@ namespace U3xU4
     // Read from binary file
     void readBinary(std::istream& s);
 
-    // Get name of the binary RME file
-    const std::string& filename() const 
-    { 
-      if (!filename_.has_value()) set_filename();
-      return *filename_; 
-    }
+    // Build name of the binary RME file on demand (not cached per instance)
+    std::string filename() const;
 
     /* Compute RMEs of single-shell U(3)xU(4) tensors
                       rho0 U(3)_0
@@ -177,6 +264,18 @@ namespace U3xU4
   public:
     // Constructor
     SingleShellTensor_gelfand(
+      const U3xU4::SingleShellTensor& base,
+      const u3::gelfands& sps3, const u3::gelfands& sps3_conj,
+      const u4::gelfands& sps4, const u4::gelfands& sps4_conj,
+      const u3::gelfand& g3, const u4::gelfand& g4)
+        : SingleShellTensor(base),
+          sps3_(sps3), sps3_conj_(sps3_conj),
+          sps4_(sps4), sps4_conj_(sps4_conj),
+          g3_(g3),
+          g4_(g4)
+    { }
+
+    SingleShellTensor_gelfand(
       utils::UInt8 n, 
       const u3::gelfands& sps3, const u3::gelfands& sps3_conj,
       const u4::gelfands& sps4, const u4::gelfands& sps4_conj, 
@@ -205,6 +304,9 @@ namespace U3xU4
                std::vector<U3xU4::ads_gelfand>, // ad's
                std::vector<U3xU4::ats_gelfand>> // a's
     expand() const;
+
+    // Flat zero-per-term-allocation expansion for SingleShellTensor::RME()
+    GelfandExpansionFlat expand_flat() const;
   };
   using SingleShellTensors_gelfand = std::vector<SingleShellTensor_gelfand>;
 

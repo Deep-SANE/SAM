@@ -196,6 +196,13 @@ namespace U3xU4
                  const ManyNucleonBasis::Irrep& ket)
   {
     thread_local UnifiedShareGammas u;
+    thread_local uint64_t tl_epoch = 0;
+    const uint64_t ep = u9_cache_epoch();
+    if (tl_epoch != ep)
+    {
+      u = UnifiedShareGammas{};
+      tl_epoch = ep;
+    }
     if (!u.unify(T, bra, ket)) return {};
     if (u.n_shells == 1) return T; // nothing has changed
 
@@ -216,33 +223,61 @@ namespace U3xU4
                             U3xU4::irrep{{0, 0, 0}, {0, 0, 0, 0}}, 1, 1);
     }
 
-    using labels_type = std::tuple<uint8_t,              // kappamax
-                                   HO::qn_t,             // LL
-                                   uint8_t,              // zetamax
-                                   HO::qn_t,             // SS
-                                   HO::qn_t,             // TT
-                                   std::shared_ptr<std::vector<double>>>; // strengths
+    using labels_type = MultiShellTensor_ShareGammas_phys::labels_type;
+    using branch_type = MultiShellTensor_ShareGammas_phys::branch_type;
 
-    std::vector<std::pair<U3xU4::OmegaElements,
-                          std::vector<labels_type>>> oOmega_LLSSTTstrengths;
-    oOmega_LLSSTTstrengths.reserve(u.n_branches());
+    const size_t n_br = u.n_branches();
+    size_t tot_lbl = 0, tot_str = 0;
+    for (uint32_t orig_idx : u.surviving_omega_idx)
+    {
+      const auto lbls = Omega_LLSSTTstrengths[orig_idx].second;
+      tot_lbl += lbls.size();
+      for (const auto& l : lbls) tot_str += std::get<5>(l).size();
+    }
+
+    std::vector<U3xU4::OmegaElement> omega_pool;
+    omega_pool.reserve(n_br * n_omega);
+    std::vector<labels_type> label_pool;
+    label_pool.reserve(tot_lbl);
+    std::vector<double> strength_pool;
+    strength_pool.reserve(tot_str);
+    std::vector<branch_type> branches;
+    branches.reserve(n_br);
 
     for (uint32_t orig_idx : u.surviving_omega_idx)
     {
-      U3xU4::OmegaElements oOmega;
-      oOmega.reserve(n_omega);
+      const size_t om_off = omega_pool.size();
       for (size_t i = 0; i < n_omega; ++i)
       {
         const auto& irr = u.omega_u3u4(orig_idx, i);
-        oOmega.emplace_back(u.omega_rhomax(orig_idx, i), irr.u3(),
-                            u.omega_etamax(orig_idx, i), irr.u4());
+        omega_pool.emplace_back(u.omega_rhomax(orig_idx, i), irr.u3(),
+                                u.omega_etamax(orig_idx, i), irr.u4());
       }
-      oOmega_LLSSTTstrengths.push_back(
-          {std::move(oOmega), Omega_LLSSTTstrengths[orig_idx].second});
+
+      const auto src_lbls = Omega_LLSSTTstrengths[orig_idx].second;
+      const size_t lbl_off = label_pool.size();
+      for (const auto& [k, LL, z, SS, TT, strengths] : src_lbls)
+      {
+        const size_t s_off = strength_pool.size();
+        if (!strengths.empty())
+          strength_pool.insert(strength_pool.end(),
+                               strengths.begin(), strengths.end());
+        label_pool.emplace_back(
+            k, LL, z, SS, TT,
+            StrengthSlice(strength_pool.data() + s_off, strengths.size()));
+      }
+
+      branches.emplace_back(
+          std::span<const U3xU4::OmegaElement>(
+              n_omega ? omega_pool.data() + om_off : nullptr, n_omega),
+          std::span<const labels_type>(
+              src_lbls.empty() ? nullptr : label_pool.data() + lbl_off,
+              src_lbls.size()));
     }
 
-    return std::optional<MultiShellTensor_ShareGammas_phys>(std::in_place,
-                std::move(oGamma), std::move(oOmega_LLSSTTstrengths),
-                T.MMT(), T.JJ(), T.MMJ());
+    return std::optional<MultiShellTensor_ShareGammas_phys>(
+        std::in_place, std::move(oGamma), std::move(omega_pool),
+        std::move(label_pool), std::move(strength_pool), std::move(branches),
+        T.MMT(), T.JJ(), T.MMJ());
   }
 } // namespace U3xU4

@@ -71,8 +71,8 @@ namespace U3xU4
     // (2) If this is an identity tensor
     if (identity())
     {
-      assert(Omega_ads_.empty());
-      assert(Omega_ats_.empty());
+      assert(Omega_ads().empty());
+      assert(Omega_ats().empty());
       assert(T() == U3xU4::irrep(0,0,0, 0,0,0,0));
       assert(rho0max() == 1);
       assert(eta0max() == 1);
@@ -81,6 +81,7 @@ namespace U3xU4
       {
         // Now calculate RMEs
         std::vector<double> rmes;
+        rmes.reserve(static_cast<size_t>(af_max) * ai_max);
         for (int af = 0; af < af_max; af++)
           for (int ai = 0; ai < ai_max; ai++)
             rmes.push_back((ai == af) ? 1.0 : 0.0);
@@ -303,32 +304,23 @@ namespace U3xU4
           for (int e = 0; e < etamax; e++)
             CGCs(row, r * etamax + e) = cgcU3(r) * cgcU4(e);
 
-        // Expand tensor into ad's and a's
+        // Expand tensor into ad's and a's (flat layout, no per-term heap allocs)
         U3xU4::SingleShellTensor_gelfand Tadat(
-            n, sps3, sps3_conj, sps4, sps4_conj, ads_, ats_, 
-            Omega_ads_, Omega_ats_, T(), rho0max(), eta0max(), gt3, gt4);
+            *this, sps3, sps3_conj, sps4, sps4_conj, gt3, gt4);
 
-        auto [coeffs, adArr, aArr] = Tadat.expand();
-        /*
-        for (size_t t = 0; t < coeffs.size(); t++)
-        {
-          std::cout << coeffs[t] << "\t";
-
-          if (!adArr.empty())
-            for (size_t j = 0; j < adArr[t].size(); j++)
-              std::cout << adArr[t][j] << "\t";
-
-          if (!aArr.empty())
-            for (size_t j = 0; j < aArr[t].size(); j++)
-              std::cout << aArr[t][j] << "\t";
-
-          std::cout << std::endl;
-        }
-        */
+        const auto flat = Tadat.expand_flat();
+        const size_t n_terms = flat.rows();
+        const size_t ncols = flat.ncols;
+        const int n_ats = num_ats();
+        const int n_ads = num_ads();
 
         // Compute full matrix elements
-        for (size_t t = 0; t < coeffs.size(); t++)
+        for (size_t t = 0; t < n_terms; t++)
         {
+          const uint8_t* a_base = flat.a_rc.data() + t * n_ats * 2;
+          const uint8_t* ad_base = flat.ad_rc.data() + t * n_ads * 2;
+          const double* c_row = flat.coeff_row(t);
+
           // Determine how ad's and a's act on SDi's
           for (size_t i = 0; i < SDarr_i.size(); i++)
           {
@@ -338,12 +330,12 @@ namespace U3xU4
             double phase = 1;
 
             // Action of a's from right to left
-            for (int a = num_ats() - 1; a >= 0 && !annihilated; a--)
+            for (int a = n_ats - 1; a >= 0 && !annihilated; a--)
             {
-              auto [p, b] = aArr[t][a].getSDLabels();
+              const size_t p = a_base[a * 2];
+              const size_t b = a_base[a * 2 + 1];
               if (SDi.is_occupied(p, b))
               {
-                // std::cout << "a: " << p << " " << b << std::endl;
                 phase *= (SDi.preceding_occupation(p, b) % 2 == 0) ? 1 : -1;
                 SDi.vacate(p, b);
               }
@@ -352,12 +344,12 @@ namespace U3xU4
             }
 
             // Action of ad's from right to left
-            for (int ad = num_ads() - 1; ad >= 0 && !annihilated; ad--)
+            for (int ad = n_ads - 1; ad >= 0 && !annihilated; ad--)
             {
-              auto [p, b] = adArr[t][ad].getSDLabels();
+              const size_t p = ad_base[ad * 2];
+              const size_t b = ad_base[ad * 2 + 1];
               if (!SDi.is_occupied(p, b))
               {
-                // std::cout << "ad: " << p << " " << b << std::endl;
                 phase *= (SDi.preceding_occupation(p, b) % 2 == 0) ? 1 : -1;
                 SDi.occupy(p, b);
               }
@@ -368,17 +360,17 @@ namespace U3xU4
             // Check which SDf matches the new SDi
             if (!annihilated)
             {
+              Eigen::Map<const Eigen::RowVectorXd> c_vec(c_row, ncols);
               for (size_t f = 0; f < SDarr_f.size(); f++)
               {
-                auto SDf = SDarr_f[f];
-                if (SDi == SDf)
+                if (SDi == SDarr_f[f])
                 {
                   for (int ai = 0; ai < ai_max; ai++)
                   {
                     for (int af = 0; af < af_max; af++)
                     {
-                      FMEs[ai * af_max + af].row(row) += phase 
-                        * coeffs_i(i, ai) * coeffs[t] * coeffs_f(f, af);
+                      FMEs[ai * af_max + af].row(row) += phase
+                        * coeffs_i(i, ai) * coeffs_f(f, af) * c_vec;
                     }
                   }
                 }
@@ -390,8 +382,6 @@ namespace U3xU4
       }
     }
 
-    // std::cout << "CGCs = " << CGCs << std::endl;
-
     // Solve for RMEs
     Eigen::ColPivHouseholderQR<Eigen::MatrixXd> factorize;
     factorize.compute(CGCs);
@@ -399,11 +389,13 @@ namespace U3xU4
     std::vector<Eigen::MatrixXd> RMEs(FMEs.size());
     for (size_t i = 0; i < FMEs.size(); i++)
     {
-      // std::cout << "FME = " << FMEs[i] << std::endl;
       RMEs[i] = factorize.solve(FMEs[i]);
+      FMEs[i].resize(0, 0);
     }
 
     std::vector<double> rmes;
+    rmes.reserve(static_cast<size_t>(af_max) * ai_max * rho0max() * eta0max() *
+                 rhomax * etamax);
     for (int af = 0; af < af_max; af++)
       for (int ai = 0; ai < ai_max; ai++)
         for (int rho0 = 0; rho0 < rho0max(); rho0++)
@@ -449,8 +441,8 @@ namespace U3xU4
     // (2) If this is an identity tensor
     if (identity())
     {
-      assert(Omega_ads_.empty());
-      assert(Omega_ats_.empty());
+      assert(Omega_ads().empty());
+      assert(Omega_ats().empty());
       assert(T() == U3xU4::irrep(0,0,0, 0,0,0,0));
       assert(rho0max() == 1);
       assert(eta0max() == 1);
@@ -459,6 +451,7 @@ namespace U3xU4
       {
         // Now calculate RMEs
         std::vector<double> rmes;
+        rmes.reserve(static_cast<size_t>(af_max) * ai_max);
         for (int af = 0; af < af_max; af++)
           for (int ai = 0; ai < ai_max; ai++)
             rmes.push_back((ai == af) ? 1.0 : 0.0);
@@ -681,32 +674,23 @@ namespace U3xU4
           for (int e = 0; e < etamax; e++)
             CGCs(row, r * etamax + e) = cgcU3(r) * cgcU4(e);
 
-        // Expand tensor into ad's and a's
+        // Expand tensor into ad's and a's (flat layout, no per-term heap allocs)
         U3xU4::SingleShellTensor_gelfand Tadat(
-            n, sps3, sps3_conj, sps4, sps4_conj, ads_, ats_, 
-            Omega_ads_, Omega_ats_, T(), rho0max(), eta0max(), gt3, gt4);
+            *this, sps3, sps3_conj, sps4, sps4_conj, gt3, gt4);
 
-        auto [coeffs, adArr, aArr] = Tadat.expand();
-        /*
-        for (size_t t = 0; t < coeffs.size(); t++)
-        {
-          std::cout << coeffs[t] << "\t";
-
-          if (!adArr.empty())
-            for (size_t j = 0; j < adArr[t].size(); j++)
-              std::cout << adArr[t][j] << "\t";
-
-          if (!aArr.empty())
-            for (size_t j = 0; j < aArr[t].size(); j++)
-              std::cout << aArr[t][j] << "\t";
-
-          std::cout << std::endl;
-        }
-        */
+        const auto flat = Tadat.expand_flat();
+        const size_t n_terms = flat.rows();
+        const size_t ncols = flat.ncols;
+        const int n_ats = num_ats();
+        const int n_ads = num_ads();
 
         // Compute full matrix elements
-        for (size_t t = 0; t < coeffs.size(); t++)
+        for (size_t t = 0; t < n_terms; t++)
         {
+          const uint8_t* a_base = flat.a_rc.data() + t * n_ats * 2;
+          const uint8_t* ad_base = flat.ad_rc.data() + t * n_ads * 2;
+          const double* c_row = flat.coeff_row(t);
+
           // Determine how ad's and a's act on SDi's
           for (size_t i = 0; i < SDarr_i.size(); i++)
           {
@@ -716,12 +700,12 @@ namespace U3xU4
             double phase = 1;
 
             // Action of a's from right to left
-            for (int a = num_ats() - 1; a >= 0 && !annihilated; a--)
+            for (int a = n_ats - 1; a >= 0 && !annihilated; a--)
             {
-              auto [p, b] = aArr[t][a].getSDLabels();
+              const size_t p = a_base[a * 2];
+              const size_t b = a_base[a * 2 + 1];
               if (SDi.is_occupied(p, b))
               {
-                // std::cout << "a: " << p << " " << b << std::endl;
                 phase *= (SDi.preceding_occupation(p, b) % 2 == 0) ? 1 : -1;
                 SDi.vacate(p, b);
               }
@@ -730,12 +714,12 @@ namespace U3xU4
             }
 
             // Action of ad's from right to left
-            for (int ad = num_ads() - 1; ad >= 0 && !annihilated; ad--)
+            for (int ad = n_ads - 1; ad >= 0 && !annihilated; ad--)
             {
-              auto [p, b] = adArr[t][ad].getSDLabels();
+              const size_t p = ad_base[ad * 2];
+              const size_t b = ad_base[ad * 2 + 1];
               if (!SDi.is_occupied(p, b))
               {
-                // std::cout << "ad: " << p << " " << b << std::endl;
                 phase *= (SDi.preceding_occupation(p, b) % 2 == 0) ? 1 : -1;
                 SDi.occupy(p, b);
               }
@@ -746,6 +730,7 @@ namespace U3xU4
             // Check which SDf matches the new SDi
             if (!annihilated)
             {
+              Eigen::Map<const Eigen::RowVectorXd> c_vec(c_row, ncols);
               for (size_t f = 0; f < SDarr_f.size(); f++)
               {
                 if (SDi == SDarr_f[f])
@@ -754,8 +739,8 @@ namespace U3xU4
                   {
                     for (int af = 0; af < af_max; af++)
                     {
-                      FMEs[ai * af_max + af].row(row) += phase 
-                        * coeffs_i(i, ai) * coeffs[t] * coeffs_f(f, af);
+                      FMEs[ai * af_max + af].row(row) += phase
+                        * coeffs_i(i, ai) * coeffs_f(f, af) * c_vec;
                     }
                   }
                 }
@@ -767,20 +752,20 @@ namespace U3xU4
       }
     }
 
-    // std::cout << "CGCs = " << CGCs << std::endl;
-
     // (3.5.7) Solve for RMEs
     Eigen::ColPivHouseholderQR<Eigen::MatrixXd> factorize;
     factorize.compute(CGCs);
 
     std::vector<Eigen::MatrixXd> RMEs(FMEs.size());
-    for (int i = 0; i < FMEs.size(); i++)
+    for (size_t i = 0; i < FMEs.size(); i++)
     {
-      // std::cout << "FME = " << FMEs[i] << std::endl;
       RMEs[i] = factorize.solve(FMEs[i]);
+      FMEs[i].resize(0, 0);
     }
 
     std::vector<double> rmes;
+    rmes.reserve(static_cast<size_t>(af_max) * ai_max * rho0max() * eta0max() *
+                 rhomax * etamax);
     for (int af = 0; af < af_max; af++)
       for (int ai = 0; ai < ai_max; ai++)
         for (int rho0 = 0; rho0 < rho0max(); rho0++)

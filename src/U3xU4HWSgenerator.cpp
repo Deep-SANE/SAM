@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -72,7 +73,7 @@ namespace U3xU4
           SD.occupy(r, c);
         }
 
-        SDarr.push_back(SD);
+        SDarr.push_back(std::move(SD));
       }
 
       // Generate next combination
@@ -104,13 +105,37 @@ namespace U3xU4
        E12p = 2, E23p = 3, E34p = 4
     */
 
-    std::vector<std::pair<size_t, UNxU4::SlaterDeterminant>> opt_SD;
+    // Map (generator id, resulting bitset) -> equation row index for O(log M)
+    // deduplication, and release the map before constructing the matrix.
+    std::map<std::pair<uint8_t, boost::dynamic_bitset<>>, size_t> opt_SD;
 
 #ifdef NULLSPACE_SPARSE
     std::vector<Eigen::Triplet<double>> ija;
 #else
     std::vector<Eigen::RowVectorXd> mat_temp;
 #endif
+
+    auto record_eq = [&](uint8_t op_id, const UNxU4::SlaterDeterminant& sd,
+                         size_t col, double val)
+    {
+      auto key = std::make_pair(op_id, sd.bits());
+      auto [it, inserted] = opt_SD.try_emplace(std::move(key), opt_SD.size());
+      const size_t row_idx = it->second;
+#ifdef NULLSPACE_SPARSE
+      ija.emplace_back(static_cast<int>(row_idx), static_cast<int>(col), val);
+#else
+      if (inserted)
+      {
+        Eigen::RowVectorXd x = Eigen::RowVectorXd::Zero(SDarr.size());
+        x(col) = val;
+        mat_temp.push_back(std::move(x));
+      }
+      else
+      {
+        mat_temp[row_idx](col) = val;
+      }
+#endif
+    };
 
     // Looping over all SDs
     for (size_t i = 0; i < SDarr.size(); i++)
@@ -121,11 +146,11 @@ namespace U3xU4
            index = SDarr[i].bits().find_next(index))
       {
         // convert flat index to (r, c)
-        auto [r, c] = SDarr[i].invert_index(index); 
+        auto [r, c] = SDarr[i].invert_index(index);
 
         // action of E12b
         int c12 = -1;
-        for (int g = 0; g < sps3.size(); g++)
+        for (int g = 0; g < static_cast<int>(sps3.size()); g++)
           if (u3::E12(sps3[c], sps3[g]))
           {
             c12 = g;
@@ -138,35 +163,12 @@ namespace U3xU4
           double phase = (sd.num_hop(r, c, r, c12) % 2 == 0) ? 1 : -1;
           sd.vacate(r, c);
           sd.occupy(r, c12);
-          std::pair<size_t, UNxU4::SlaterDeterminant> p(0, sd);
-          auto it = std::find(opt_SD.begin(), opt_SD.end(), p);
-          if (it == opt_SD.end())
-          {
-#ifdef NULLSPACE_SPARSE
-            ija.emplace_back(opt_SD.size(), i, phase * sps3[c].e12());
-#else
-            Eigen::RowVectorXd x(SDarr.size());
-            x.setZero();
-            x(i) = phase * sps3[c].e12();
-            mat_temp.push_back(x);
-#endif
-            opt_SD.push_back(p);
-          }
-          else
-          {
-#ifdef NULLSPACE_SPARSE
-            ija.emplace_back(std::distance(opt_SD.begin(), it), i,
-                             phase * sps3[c].e12());
-#else
-            mat_temp[std::distance(opt_SD.begin(), it)](i) =
-                phase * sps3[c].e12();
-#endif
-          }
+          record_eq(0, sd, i, phase * sps3[c].e12());
         }
 
         // action of E23b
         int c23 = -1;
-        for (int g = 0; g < sps3.size(); g++)
+        for (int g = 0; g < static_cast<int>(sps3.size()); g++)
           if (u3::E23_12(sps3[c], sps3[g]))
           {
             c23 = g;
@@ -179,35 +181,12 @@ namespace U3xU4
           double phase = (sd.num_hop(r, c, r, c23) % 2 == 0) ? 1 : -1;
           sd.vacate(r, c);
           sd.occupy(r, c23);
-          std::pair<size_t, UNxU4::SlaterDeterminant> p(1, sd);
-          auto it = std::find(opt_SD.begin(), opt_SD.end(), p);
-          if (it == opt_SD.end())
-          {
-#ifdef NULLSPACE_SPARSE
-            ija.emplace_back(opt_SD.size(), i, phase * sps3[c].e23_12());
-#else
-            Eigen::RowVectorXd x(SDarr.size());
-            x.setZero();
-            x(i) = phase * sps3[c].e23_12();
-            mat_temp.push_back(x);
-#endif
-            opt_SD.push_back(p);
-          }
-          else
-          {
-#ifdef NULLSPACE_SPARSE
-            ija.emplace_back(std::distance(opt_SD.begin(), it), i,
-                             phase * sps3[c].e23_12());
-#else
-            mat_temp[std::distance(opt_SD.begin(), it)](i) =
-                phase * sps3[c].e23_12();
-#endif
-          }
+          record_eq(1, sd, i, phase * sps3[c].e23_12());
         }
 
         // action of E12p
         int r12 = -1;
-        for (int g = 0; g < sps4.size(); g++)
+        for (int g = 0; g < static_cast<int>(sps4.size()); g++)
           if (u4::E12(sps4[r], sps4[g]))
           {
             r12 = g;
@@ -220,35 +199,12 @@ namespace U3xU4
           double phase = (sd.num_hop(r, c, r12, c) % 2 == 0) ? 1 : -1;
           sd.vacate(r, c);
           sd.occupy(r12, c);
-          std::pair<size_t, UNxU4::SlaterDeterminant> p(2, sd);
-          auto it = std::find(opt_SD.begin(), opt_SD.end(), p);
-          if (it == opt_SD.end())
-          {
-#ifdef NULLSPACE_SPARSE
-            ija.emplace_back(opt_SD.size(), i, phase * sps4[r].e12());
-#else
-            Eigen::RowVectorXd x(SDarr.size());
-            x.setZero();
-            x(i) = phase * sps4[r].e12();
-            mat_temp.push_back(x);
-#endif
-            opt_SD.push_back(p);
-          }
-          else
-          {
-#ifdef NULLSPACE_SPARSE
-            ija.emplace_back(std::distance(opt_SD.begin(), it), i,
-                             phase * sps4[r].e12());
-#else
-            mat_temp[std::distance(opt_SD.begin(), it)](i) =
-                phase * sps4[r].e12();
-#endif
-          }
+          record_eq(2, sd, i, phase * sps4[r].e12());
         }
 
         // action of E23p
         int r23 = -1;
-        for (int g = 0; g < sps4.size(); g++)
+        for (int g = 0; g < static_cast<int>(sps4.size()); g++)
           if (u4::E23_12(sps4[r], sps4[g]))
           {
             r23 = g;
@@ -261,35 +217,12 @@ namespace U3xU4
           double phase = (sd.num_hop(r, c, r23, c) % 2 == 0) ? 1 : -1;
           sd.vacate(r, c);
           sd.occupy(r23, c);
-          std::pair<size_t, UNxU4::SlaterDeterminant> p(3, sd);
-          auto it = std::find(opt_SD.begin(), opt_SD.end(), p);
-          if (it == opt_SD.end())
-          {
-#ifdef NULLSPACE_SPARSE
-            ija.emplace_back(opt_SD.size(), i, phase * sps4[r].e23_12());
-#else
-            Eigen::RowVectorXd x(SDarr.size());
-            x.setZero();
-            x(i) = phase * sps4[r].e23_12();
-            mat_temp.push_back(x);
-#endif
-            opt_SD.push_back(p);
-          }
-          else
-          {
-#ifdef NULLSPACE_SPARSE
-            ija.emplace_back(std::distance(opt_SD.begin(), it), i,
-                             phase * sps4[r].e23_12());
-#else
-            mat_temp[std::distance(opt_SD.begin(), it)](i) =
-                phase * sps4[r].e23_12();
-#endif
-          }
+          record_eq(3, sd, i, phase * sps4[r].e23_12());
         }
 
         // action of E34p
         int r34 = -1;
-        for (int g = 0; g < sps4.size(); g++)
+        for (int g = 0; g < static_cast<int>(sps4.size()); g++)
           if (u4::E34_13(sps4[r], sps4[g]))
           {
             r34 = g;
@@ -302,41 +235,24 @@ namespace U3xU4
           double phase = (sd.num_hop(r, c, r34, c) % 2 == 0) ? 1 : -1;
           sd.vacate(r, c);
           sd.occupy(r34, c);
-          std::pair<size_t, UNxU4::SlaterDeterminant> p(4, sd);
-          auto it = std::find(opt_SD.begin(), opt_SD.end(), p);
-          if (it == opt_SD.end())
-          {
-#ifdef NULLSPACE_SPARSE
-            ija.emplace_back(opt_SD.size(), i, phase * sps4[r].e34_13());
-#else
-            Eigen::RowVectorXd x(SDarr.size());
-            x.setZero();
-            x(i) = phase * sps4[r].e34_13();
-            mat_temp.push_back(x);
-#endif
-            opt_SD.push_back(p);
-          }
-          else
-          {
-#ifdef NULLSPACE_SPARSE
-            ija.emplace_back(std::distance(opt_SD.begin(), it), i,
-                             phase * sps4[r].e34_13());
-#else
-            mat_temp[std::distance(opt_SD.begin(), it)](i) =
-                phase * sps4[r].e34_13();
-#endif
-          }
+          record_eq(4, sd, i, phase * sps4[r].e34_13());
         }
       }
     }
 
+    const size_t n_rows = opt_SD.size();
+    opt_SD.clear();
+
 #ifdef NULLSPACE_SPARSE
-    Eigen::SparseMatrix<double> mat(opt_SD.size(), SDarr.size());
+    Eigen::SparseMatrix<double> mat(n_rows, SDarr.size());
     mat.setFromTriplets(ija.begin(), ija.end());
 #else
     Eigen::MatrixXd mat(mat_temp.size(), SDarr.size());
     for (size_t i = 0; i < mat_temp.size(); i++)
+    {
       mat.row(i) = mat_temp[i];
+      mat_temp[i].resize(0);
+    }
 #endif
 
     // std::cout << mat << std::endl;
@@ -372,7 +288,7 @@ namespace U3xU4
     // std::cout << "The matrix size is " << mat.size() << " with error "
     //          << utils::nullspace_error(mat, expansion) << std::endl;
 
-    return std::make_pair(SDarr, expansion);
+    return std::make_pair(std::move(SDarr), std::move(expansion));
   }
 
   std::filesystem::path get_HWS_file(const U3xU4::GammaElement& G, 
@@ -465,16 +381,16 @@ namespace U3xU4
 
     // std::cout << rows << "," << cols << std::endl;
 
+    std::vector<unsigned long> blocks(block_count);
+    std::vector<double> coeff(cols);
     for (size_t i = 0; i < rows; i++)
-    {      
-      std::vector<unsigned long> blocks(block_count);
+    {
       utils::readBinary(file, blocks);
 
       boost::dynamic_bitset<> bits(bit_count);
       boost::from_block_range(blocks.begin(), blocks.end(), bits);
-      SDarr.emplace_back(bits);
+      SDarr.emplace_back(std::move(bits));
 
-      std::vector<double> coeff(cols);
       utils::readBinary(file, coeff);
       for (size_t j = 0; j < cols; j++) coeffs(i, j) = coeff[j];
     }

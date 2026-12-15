@@ -187,7 +187,9 @@ namespace U3xU4
       utils::writeBinary(s, TT);
       size_t cnt_strength = strengths.size();
       utils::writeBinary(s, cnt_strength);
-      for (const auto& c : strengths) utils::writeBinary(s, c);
+      if (cnt_strength > 0)
+        s.write(reinterpret_cast<const char*>(strengths.data()),
+                static_cast<std::streamsize>(cnt_strength * sizeof(double)));
     }
   }
 
@@ -200,18 +202,27 @@ namespace U3xU4
 
     size_t cnt;
     utils::readBinary(s, cnt);
-    LLSSTTstrengths_.resize(cnt);
-    for (auto& [kappamax, LL, zetamax, SS, TT, strengths] : LLSSTTstrengths_)
+    LLSSTTstrengths_.clear();
+    LLSSTTstrengths_.reserve(cnt);
+
+    for (size_t b = 0; b < cnt; ++b)
     {
+      uint8_t kappamax = 0, zetamax = 0;
+      HO::qn_t LL = 0, SS = 0, TT = 0;
       utils::readBinary(s, kappamax);
       utils::readBinary(s, LL);
       utils::readBinary(s, zetamax);
       utils::readBinary(s, SS);
       utils::readBinary(s, TT);
-      size_t cnt_strength;
+      size_t cnt_strength = 0;
       utils::readBinary(s, cnt_strength);
-      strengths.resize(cnt_strength);
-      for (auto& c : strengths) utils::readBinary(s, c);
+
+      std::vector<double> strengths(cnt_strength);
+      if (cnt_strength > 0)
+        s.read(reinterpret_cast<char*>(strengths.data()),
+               static_cast<std::streamsize>(cnt_strength * sizeof(double)));
+      LLSSTTstrengths_.emplace_back(
+          kappamax, LL, zetamax, SS, TT, std::move(strengths));
     }
   }
 

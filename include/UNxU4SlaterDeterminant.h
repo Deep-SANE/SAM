@@ -46,7 +46,13 @@ namespace UNxU4
     // Constructor
     SlaterDeterminant(int n); // n is shell number
     SlaterDeterminant(const boost::dynamic_bitset<>& b);
+    SlaterDeterminant(boost::dynamic_bitset<>&& b)
+      : bits_(std::move(b)), N_(static_cast<uint8_t>(bits_.size() / 4))
+    { }
     SlaterDeterminant(const SlaterDeterminant& other);
+    SlaterDeterminant(SlaterDeterminant&& other) noexcept = default;
+    SlaterDeterminant& operator=(const SlaterDeterminant& other) = default;
+    SlaterDeterminant& operator=(SlaterDeterminant&& other) noexcept = default;
 
     // Getters
     const boost::dynamic_bitset<>& bits() const { return bits_; }

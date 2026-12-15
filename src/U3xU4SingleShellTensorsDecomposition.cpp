@@ -44,19 +44,23 @@ namespace U3xU4
     auto n = shell();
     auto rhomax = rho0max();
     auto etamax = eta0max();
+    const U3xU4::irreps omega_ads(Omega_ads().begin(), Omega_ads().end());
+    const U3xU4::irreps omega_ats(Omega_ats().begin(), Omega_ats().end());
 
     // only ads
     if (num_ats() == 0)
     {
-      U3xU4::Tad_gelfand Tad(n, sps3_, sps4_, Omega_ads(), g3_, g4_);
+      U3xU4::Tad_gelfand Tad(n, sps3_, sps4_, omega_ads, g3_, g4_);
 
       auto [coeffs_, adsArr_] = Tad.expand();
 
+      coeffs.reserve(coeffs_.size());
+      adsArr.reserve(coeffs_.size());
       for (size_t i = 0; i < coeffs_.size(); i++)
       {
         Eigen::RowVectorXd x(1);
         x(0) = coeffs_[i];
-        coeffs.push_back(x);
+        coeffs.push_back(std::move(x));
         adsArr.push_back(std::move(adsArr_[i]));
       }
     }
@@ -64,29 +68,24 @@ namespace U3xU4
     // only ats
     else if (num_ads() == 0)
     {
-      U3xU4::Tat_gelfand Tat(n, sps3_, sps3_conj_, sps4_, sps4_conj_, 
-                             Omega_ats(), g3_, g4_);
+      U3xU4::Tat_gelfand Tat(n, sps3_, sps3_conj_, sps4_, sps4_conj_,
+                             omega_ats, g3_, g4_);
 
       auto [coeffs_, atsArr_] = Tat.expand();
 
+      coeffs.reserve(coeffs_.size());
+      atsArr.reserve(coeffs_.size());
       for (size_t i = 0; i < coeffs_.size(); i++)
       {
         Eigen::RowVectorXd x(1);
         x(0) = coeffs_[i];
-        coeffs.push_back(x);
+        coeffs.push_back(std::move(x));
         atsArr.push_back(std::move(atsArr_[i]));
       }
     }
 
     else
     {
-      int shell_dim = 2 * (n + 1) * (n + 2), estimate = 1;
-      for (int i = 0; i < num_ads(); i++) estimate *= shell_dim;
-      for (int i = 0; i < num_ats(); i++) estimate *= shell_dim;
-      coeffs.reserve(estimate);
-      adsArr.reserve(estimate);
-      atsArr.reserve(estimate);
-
       u3::gelfands g3Arr1, g3Arr2;
       u4::gelfands g4Arr1, g4Arr2;
 
@@ -119,7 +118,7 @@ namespace U3xU4
       std::vector<std::pair<int, int>> uncouple_g4 =
           u4::expand_to_uncoupled(g4_, g4Arr1, g4Arr2);
 
-      int jj3 = g3_.Lambdax2(), mm3 = g3_.MLambdax2(), 
+      int jj3 = g3_.Lambdax2(), mm3 = g3_.MLambdax2(),
           jj4 = g4_.Lambdax2(), mm4 = g4_.MLambdax2();
 
       for (size_t i = 0; i < uncouple_g3.size(); i++)
@@ -131,10 +130,10 @@ namespace U3xU4
             jj3_2 = g3_2.Lambdax2(), mm3_2 = g3_2.MLambdax2();
 
         const auto accU3 = wigU3U2db.get(
-          g3_1.n13(), g3_1.n23(), g3_1.n33(), g3_1.n12(), g3_1.n22(), 
-          g3_2.n13(), g3_2.n23(), g3_2.n33(), g3_2.n12(), g3_2.n22(), 
+          g3_1.n13(), g3_1.n23(), g3_1.n33(), g3_1.n12(), g3_1.n22(),
+          g3_2.n13(), g3_2.n23(), g3_2.n33(), g3_2.n12(), g3_2.n22(),
           g3_.n13(), g3_.n23(), g3_.n33(), g3_.n12(), g3_.n22());
-        
+
         if (accU3.size() == 0) continue;
 
         double cgc3 = cgcs.get({jj3_1, jj3_2, jj3, mm3_1, mm3_2, mm3});
@@ -145,25 +144,25 @@ namespace U3xU4
 
         for (size_t j = 0; j < uncouple_g4.size(); j++)
         {
-          const auto& g4_1 = g4Arr1[uncouple_g4[j].first]; 
+          const auto& g4_1 = g4Arr1[uncouple_g4[j].first];
           const auto& g4_2 = g4Arr2[uncouple_g4[j].second];
 
           int jj4_1 = g4_1.Lambdax2(), mm4_1 = g4_1.MLambdax2(),
               jj4_2 = g4_2.Lambdax2(), mm4_2 = g4_2.MLambdax2();
 
           const auto accU4 = wigU4U3db.get(
-            g4_1.n14(), g4_1.n24(), g4_1.n34(), g4_1.n44(), 
-            g4_1.n13(), g4_1.n23(), g4_1.n33(), 
-            g4_2.n14(), g4_2.n24(), g4_2.n34(), g4_2.n44(), 
-            g4_2.n13(), g4_2.n23(), g4_2.n33(), 
-            g4_.n14(), g4_.n24(), g4_.n34(), g4_.n44(), 
+            g4_1.n14(), g4_1.n24(), g4_1.n34(), g4_1.n44(),
+            g4_1.n13(), g4_1.n23(), g4_1.n33(),
+            g4_2.n14(), g4_2.n24(), g4_2.n34(), g4_2.n44(),
+            g4_2.n13(), g4_2.n23(), g4_2.n33(),
+            g4_.n14(), g4_.n24(), g4_.n34(), g4_.n44(),
             g4_.n13(), g4_.n23(), g4_.n33());
 
           if (accU4.size() == 0) continue;
 
           const auto accU3_4 = wigU3U2db.get(
-            g4_1.n13(), g4_1.n23(), g4_1.n33(), g4_1.n12(), g4_1.n22(), 
-            g4_2.n13(), g4_2.n23(), g4_2.n33(), g4_2.n12(), g4_2.n22(), 
+            g4_1.n13(), g4_1.n23(), g4_1.n33(), g4_1.n12(), g4_1.n22(),
+            g4_2.n13(), g4_2.n23(), g4_2.n33(), g4_2.n12(), g4_2.n22(),
             g4_.n13(), g4_.n23(), g4_.n33(), g4_.n12(), g4_.n22());
 
           if (accU3_4.size() == 0) continue;
@@ -180,12 +179,12 @@ namespace U3xU4
           if (cgcU4.norm() <= 1e-15) continue;
 
           // uncouple Tad
-          U3xU4::Tad_gelfand Tad(n, sps3_, sps4_, Omega_ads(), g3_1, g4_1);
+          U3xU4::Tad_gelfand Tad(n, sps3_, sps4_, omega_ads, g3_1, g4_1);
           auto [coeffs_ads, adsArr_] = Tad.expand();
 
           // uncouple Tat
           U3xU4::Tat_gelfand Tat(n, sps3_, sps3_conj_, sps4_, sps4_conj_,
-                                 Omega_ats(), g3_2, g4_2);
+                                 omega_ats, g3_2, g4_2);
           auto [coeffs_ats, atsArr_] = Tat.expand();
 
           for (size_t k = 0; k < coeffs_ads.size(); k++)
@@ -211,8 +210,186 @@ namespace U3xU4
       }
     }
 
-    return std::make_tuple(std::move(coeffs), 
+    return std::make_tuple(std::move(coeffs),
                            std::move(adsArr), std::move(atsArr));
+  }
+
+  GelfandExpansionFlat SingleShellTensor_gelfand::expand_flat() const
+  {
+    auto& cgcs = utils::cgcs();
+    auto& wigU3U2db = u3::wigU3U2db();
+    auto& wigU4U3db = u4::wigU4U3db();
+
+    GelfandExpansionFlat out;
+    const auto n = shell();
+    const size_t rhomax = static_cast<size_t>(rho0max());
+    const size_t etamax = static_cast<size_t>(eta0max());
+    out.ncols = rhomax * etamax;
+    out.num_ads = static_cast<uint8_t>(num_ads());
+    out.num_ats = static_cast<uint8_t>(num_ats());
+
+    const U3xU4::irreps omega_ads(Omega_ads().begin(), Omega_ads().end());
+    const U3xU4::irreps omega_ats(Omega_ats().begin(), Omega_ats().end());
+
+    auto append_ads = [&](const U3xU4::ads_gelfand& ops)
+    {
+      for (const auto& op : ops)
+      {
+        auto [r, c] = op.getSDLabels();
+        out.ad_rc.push_back(static_cast<uint8_t>(r));
+        out.ad_rc.push_back(static_cast<uint8_t>(c));
+      }
+    };
+    auto append_ats = [&](const U3xU4::ats_gelfand& ops)
+    {
+      for (const auto& op : ops)
+      {
+        auto [r, c] = op.getSDLabels();
+        out.a_rc.push_back(static_cast<uint8_t>(r));
+        out.a_rc.push_back(static_cast<uint8_t>(c));
+      }
+    };
+
+    if (num_ats() == 0)
+    {
+      U3xU4::Tad_gelfand Tad(n, sps3_, sps4_, omega_ads, g3_, g4_);
+      auto [coeffs_, adsArr_] = Tad.expand();
+      out.coeffs.reserve(coeffs_.size());
+      out.ad_rc.reserve(coeffs_.size() * out.num_ads * 2);
+      for (size_t i = 0; i < coeffs_.size(); i++)
+      {
+        out.coeffs.push_back(coeffs_[i]);
+        append_ads(adsArr_[i]);
+      }
+      return out;
+    }
+
+    if (num_ads() == 0)
+    {
+      U3xU4::Tat_gelfand Tat(n, sps3_, sps3_conj_, sps4_, sps4_conj_,
+                             omega_ats, g3_, g4_);
+      auto [coeffs_, atsArr_] = Tat.expand();
+      out.coeffs.reserve(coeffs_.size());
+      out.a_rc.reserve(coeffs_.size() * out.num_ats * 2);
+      for (size_t i = 0; i < coeffs_.size(); i++)
+      {
+        out.coeffs.push_back(coeffs_[i]);
+        append_ats(atsArr_[i]);
+      }
+      return out;
+    }
+
+    u3::gelfands g3Arr1, g3Arr2;
+    u4::gelfands g4Arr1, g4Arr2;
+
+    if (num_ads() > 1)
+    {
+      g3Arr1 = u3::gelfandBasis(Omega_ads().back().u3());
+      g4Arr1 = u4::gelfandBasis(Omega_ads().back().u4());
+    }
+    else
+    {
+      g3Arr1 = sps3_;
+      g4Arr1 = sps4_;
+    }
+
+    if (num_ats() > 1)
+    {
+      g3Arr2 = u3::gelfandBasis(Omega_ats().back().u3());
+      g4Arr2 = u4::gelfandBasis(Omega_ats().back().u4());
+    }
+    else
+    {
+      g3Arr2 = sps3_conj_;
+      g4Arr2 = sps4_conj_;
+    }
+
+    std::vector<std::pair<int, int>> uncouple_g3 =
+        u3::expand_to_uncoupled(g3_, g3Arr1, g3Arr2);
+    std::vector<std::pair<int, int>> uncouple_g4 =
+        u4::expand_to_uncoupled(g4_, g4Arr1, g4Arr2);
+
+    int jj3 = g3_.Lambdax2(), mm3 = g3_.MLambdax2(),
+        jj4 = g4_.Lambdax2(), mm4 = g4_.MLambdax2();
+
+    std::vector<double> cgcU4(etamax);
+    for (size_t i = 0; i < uncouple_g3.size(); i++)
+    {
+      const auto& g3_1 = g3Arr1[uncouple_g3[i].first];
+      const auto& g3_2 = g3Arr2[uncouple_g3[i].second];
+
+      int jj3_1 = g3_1.Lambdax2(), mm3_1 = g3_1.MLambdax2(),
+          jj3_2 = g3_2.Lambdax2(), mm3_2 = g3_2.MLambdax2();
+
+      const auto accU3 = wigU3U2db.get(
+          g3_1.n13(), g3_1.n23(), g3_1.n33(), g3_1.n12(), g3_1.n22(),
+          g3_2.n13(), g3_2.n23(), g3_2.n33(), g3_2.n12(), g3_2.n22(),
+          g3_.n13(), g3_.n23(), g3_.n33(), g3_.n12(), g3_.n22());
+      if (accU3.size() == 0) continue;
+
+      double cgc3 = cgcs.get({jj3_1, jj3_2, jj3, mm3_1, mm3_2, mm3});
+      auto cgcU3 = accU3 * cgc3;
+      if (cgcU3.norm() <= 1e-15) continue;
+
+      for (size_t j = 0; j < uncouple_g4.size(); j++)
+      {
+        const auto& g4_1 = g4Arr1[uncouple_g4[j].first];
+        const auto& g4_2 = g4Arr2[uncouple_g4[j].second];
+
+        int jj4_1 = g4_1.Lambdax2(), mm4_1 = g4_1.MLambdax2(),
+            jj4_2 = g4_2.Lambdax2(), mm4_2 = g4_2.MLambdax2();
+
+        const auto accU4 = wigU4U3db.get(
+            g4_1.n14(), g4_1.n24(), g4_1.n34(), g4_1.n44(),
+            g4_1.n13(), g4_1.n23(), g4_1.n33(),
+            g4_2.n14(), g4_2.n24(), g4_2.n34(), g4_2.n44(),
+            g4_2.n13(), g4_2.n23(), g4_2.n33(),
+            g4_.n14(), g4_.n24(), g4_.n34(), g4_.n44(),
+            g4_.n13(), g4_.n23(), g4_.n33());
+        if (accU4.size() == 0) continue;
+
+        const auto accU3_4 = wigU3U2db.get(
+            g4_1.n13(), g4_1.n23(), g4_1.n33(), g4_1.n12(), g4_1.n22(),
+            g4_2.n13(), g4_2.n23(), g4_2.n33(), g4_2.n12(), g4_2.n22(),
+            g4_.n13(), g4_.n23(), g4_.n33(), g4_.n12(), g4_.n22());
+        if (accU3_4.size() == 0) continue;
+
+        double cgc4 = cgcs.get({jj4_1, jj4_2, jj4, mm4_1, mm4_2, mm4});
+        std::fill(cgcU4.begin(), cgcU4.end(), 0.0);
+        double norm2 = 0.0;
+        for (size_t e = 0; e < etamax; e++)
+        {
+          double s = 0.0;
+          for (size_t r = 0; r < static_cast<size_t>(accU4.rows()); r++)
+            s += accU4(r, e) * accU3_4(r) * cgc4;
+          cgcU4[e] = s;
+          norm2 += s * s;
+        }
+        if (norm2 <= 1e-30) continue;
+
+        U3xU4::Tad_gelfand Tad(n, sps3_, sps4_, omega_ads, g3_1, g4_1);
+        auto [coeffs_ads, adsArr_] = Tad.expand();
+
+        U3xU4::Tat_gelfand Tat(n, sps3_, sps3_conj_, sps4_, sps4_conj_,
+                               omega_ats, g3_2, g4_2);
+        auto [coeffs_ats, atsArr_] = Tat.expand();
+
+        for (size_t k = 0; k < coeffs_ads.size(); k++)
+        {
+          for (size_t l = 0; l < coeffs_ats.size(); l++)
+          {
+            const double prod = coeffs_ads[k] * coeffs_ats[l];
+            for (size_t r = 0; r < rhomax; r++)
+              for (size_t e = 0; e < etamax; e++)
+                out.coeffs.push_back(cgcU3(r) * cgcU4[e] * prod);
+            append_ads(adsArr_[k]);
+            append_ats(atsArr_[l]);
+          }
+        }
+      }
+    }
+
+    return out;
   }
 
   // expand coupled product of creation and annihilation tensors
@@ -227,18 +404,20 @@ namespace U3xU4
     auto n = shell();
     auto rhomax = rho0max();
     auto etamax = eta0max();
+    const U3xU4::irreps omega_ads(Omega_ads().begin(), Omega_ads().end());
+    const U3xU4::irreps omega_ats(Omega_ats().begin(), Omega_ats().end());
 
     // pure creation tensor: the whole expansion is Tad's (all ad operators)
     if (num_ats() == 0)
     {
-      U3xU4::Tad_phys Tad(n, Omega_ads(), LL_, SS_, TT_, MMT_, JJ_, MMJ_, labels_);
+      U3xU4::Tad_phys Tad(n, omega_ads, LL_, SS_, TT_, MMT_, JJ_, MMJ_, labels_);
       return Tad.expand();
     }
 
     // pure annihilation tensor: the whole expansion is Tat's (all a operators)
     if (num_ads() == 0)
     {
-      U3xU4::Tat_phys Tat(n, Omega_ats(), LL_, SS_, TT_, MMT_, JJ_, MMJ_, labels_);
+      U3xU4::Tat_phys Tat(n, omega_ats, LL_, SS_, TT_, MMT_, JJ_, MMJ_, labels_);
       return Tat.expand();
     }
 
@@ -325,7 +504,7 @@ namespace U3xU4
                     double cgcT = cgcs.get({TT1, TT2, TT(), MMT1, MMT2, MMT()});
 
                     U3xU4::Tad_phys 
-                      Tad(n, Omega_ads(), LL1, SS1, TT1, MMT1, JJ1, MMJ1, labels_);
+                      Tad(n, omega_ads, LL1, SS1, TT1, MMT1, JJ1, MMJ1, labels_);
 
                     Expansion ead;   // lazy Tad expansion (computed once)
 
@@ -345,7 +524,7 @@ namespace U3xU4
                       if (ead.empty()) ead = Tad.expand();
 
                       U3xU4::Tat_phys
-                        Tat(n, Omega_ats(), LL2, SS2, TT2, MMT2, JJ2, MMJ2, labels_);
+                        Tat(n, omega_ats, LL2, SS2, TT2, MMT2, JJ2, MMJ2, labels_);
                       Expansion eat = Tat.expand();
 
                       for (size_t i = 0; i < ead.rows(); i++)

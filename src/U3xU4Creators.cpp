@@ -50,7 +50,6 @@ namespace U3xU4
     std::vector<U3xU4::ads_gelfand> tensorsArr;
 
     auto num = num_ads();
-    int shell_dim = 2 * (n_ + 1) * (n_ + 2);
 
     // one ad
     if (num == 1)
@@ -66,15 +65,16 @@ namespace U3xU4
     // two ad's
     else if (num == 2)
     {
-      size_t estimate = shell_dim * shell_dim;
-      coeffs.reserve(estimate);
-      tensorsArr.reserve(estimate);
-
       std::vector<std::pair<int, int>> uncouple_g3 =
           u3::expand_to_uncoupled(g3_, sps3_, sps3_);
 
       std::vector<std::pair<int, int>> uncouple_g4 =
           u4::expand_to_uncoupled(g4_, sps4_, sps4_);
+
+      const size_t estimate =
+          std::min<size_t>(uncouple_g3.size() * uncouple_g4.size(), 4096);
+      coeffs.reserve(estimate);
+      tensorsArr.reserve(estimate);
 
       int jj3 = g3_.Lambdax2(), mm3 = g3_.MLambdax2(), 
           jj4 = g4_.Lambdax2(), mm4 = g4_.MLambdax2();
@@ -152,10 +152,6 @@ namespace U3xU4
     // three ad's
     else if (num == 3)
     {
-      size_t estimate = shell_dim * shell_dim * shell_dim;
-      coeffs.reserve(estimate);
-      tensorsArr.reserve(estimate);
-
       u3::gelfands g3Arr0 = u3::gelfandBasis(Omegas_[0].u3());
       u4::gelfands g4Arr0 = u4::gelfandBasis(Omegas_[0].u4());
 
