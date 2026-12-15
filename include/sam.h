@@ -1,6 +1,11 @@
 #pragma once
 
 #include <cstdint>
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#elif defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include <utils.h>
 #include <u3lib.h>
@@ -49,13 +54,24 @@ namespace sam
 
   inline void finalize_thread()
   {
+#ifdef UNCOUPLE_ME_CACHE
+    HO::finalize_twbme_cache_thread();
+#endif
     u4::finalize_thread();   // cascades: u4 -> u3 -> utils
   }
 
   inline void clear() 
   {
     U3xU4::clear_u9_caches();
+#ifdef UNCOUPLE_ME_CACHE
+    HO::clear_twbme_cache();
+#endif
     u4::clear();
     u3::clear();
+#if defined(__APPLE__)
+    malloc_zone_pressure_relief(nullptr, 0);
+#elif defined(__GLIBC__)
+    malloc_trim(0);
+#endif
   }
 } // namespace sam

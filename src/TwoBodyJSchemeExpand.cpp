@@ -64,7 +64,30 @@ namespace JT
           }
           U3xU4::MultiShellTensor_phys t = task.candidates[ic];
           stats.n_surviving_lstt += cand_blocks[ic].size();
-          t.setLLSSTTstrengths(cand_blocks[ic]);
+          t.setLLSSTTstrengths(std::move(cand_blocks[ic]));
+          out_tensors.push_back(std::move(t));
+          ++stats.n_surviving_tensors;
+        }
+      }
+
+      void collect_surviving_tensors_move(
+          ShellQuadTask& task,
+          std::vector<std::vector<detail::LLSSTTBlock>>& cand_blocks,
+          const ExpandConfig& cfg,
+          U3xU4::MultiShellTensors_phys& out_tensors,
+          ProfileStats& stats)
+      {
+        for (std::size_t ic = 0; ic < task.candidates.size(); ++ic)
+        {
+          if (cand_blocks[ic].empty())
+          {
+            if (cfg.keep_empty)
+              out_tensors.push_back(std::move(task.candidates[ic]));
+            continue;
+          }
+          U3xU4::MultiShellTensor_phys t = std::move(task.candidates[ic]);
+          stats.n_surviving_lstt += cand_blocks[ic].size();
+          t.setLLSSTTstrengths(std::move(cand_blocks[ic]));
           out_tensors.push_back(std::move(t));
           ++stats.n_surviving_tensors;
         }
@@ -92,8 +115,8 @@ namespace JT
     }
 
     ScalarTBMEProvider::ScalarTBMEProvider(const HO::TwBME_scalar& tbme,
-                                           int max_shell)
-        : tbme_(tbme), orbit_map_(max_shell, "NuHamil")
+                                           int /*max_shell*/)
+        : tbme_(tbme)
     {}
 
     double ScalarTBMEProvider::eval(int ea, int lla, int jja, int mmta,
@@ -112,10 +135,11 @@ namespace JT
       const int na = (ea - la) / 2, nb = (eb - lb) / 2;
       const int nc = (ec - lc) / 2, nd = (ed - ld) / 2;
 
-      const uint16_t a = orbit_map_.getIndex(na, la, jja, mmta);
-      const uint16_t b = orbit_map_.getIndex(nb, lb, jjb, mmtb);
-      const uint16_t c = orbit_map_.getIndex(nc, lc, jjc, mmtc);
-      const uint16_t d = orbit_map_.getIndex(nd, ld, jjd, mmtd);
+      const auto& om = tbme_.orbits();
+      const uint16_t a = om.getIndex(na, la, jja, mmta);
+      const uint16_t b = om.getIndex(nb, lb, jjb, mmtb);
+      const uint16_t c = om.getIndex(nc, lc, jjc, mmtc);
+      const uint16_t d = om.getIndex(nd, ld, jjd, mmtd);
 
       // Pauli exclusion for two identical orbits in a J-coupled pair: J even
       if ((a == b && (JJab & 3) != 0) || (c == d && (JJab & 3) != 0))
@@ -128,8 +152,8 @@ namespace JT
     }
 
     GeneralTBMEProvider::GeneralTBMEProvider(const HO::TwBME_general& tbme,
-                                             int parity, int max_shell)
-        : tbme_(tbme), orbit_map_(max_shell, "NuHamil"), parity_(parity)
+                                             int parity, int /*max_shell*/)
+        : tbme_(tbme), parity_(parity)
     {}
 
     double GeneralTBMEProvider::eval(int ea, int lla, int jja, int mmta,
@@ -144,10 +168,11 @@ namespace JT
       const int na = (ea - la) / 2, nb = (eb - lb) / 2;
       const int nc = (ec - lc) / 2, nd = (ed - ld) / 2;
 
-      const uint16_t a = orbit_map_.getIndex(na, la, jja, mmta);
-      const uint16_t b = orbit_map_.getIndex(nb, lb, jjb, mmtb);
-      const uint16_t c = orbit_map_.getIndex(nc, lc, jjc, mmtc);
-      const uint16_t d = orbit_map_.getIndex(nd, ld, jjd, mmtd);
+      const auto& om = tbme_.orbits();
+      const uint16_t a = om.getIndex(na, la, jja, mmta);
+      const uint16_t b = om.getIndex(nb, lb, jjb, mmtb);
+      const uint16_t c = om.getIndex(nc, lc, jjc, mmtc);
+      const uint16_t d = om.getIndex(nd, ld, jjd, mmtd);
 
       if ((a == b && (JJab & 3) != 0) || (c == d && (JJcd & 3) != 0))
         return 0.0;
@@ -303,6 +328,34 @@ namespace JT
                                                       cfg, stats);
 
       collect_surviving_tensors(task, cand_blocks, cfg, out_tensors, stats);
+    }
+
+    void process_shell_quad(ShellQuadTask&& task,
+                            const JSchemeProvider& provider,
+                            const ExpandConfig& cfg,
+                            U3xU4::MultiShellTensors_phys& out_tensors,
+                            ProfileStats& stats)
+    {
+      if (task.candidates.empty()) return;
+
+      const detail::PathTables paths = detail::build_path_tables(task);
+      const detail::U4StageData u4 =
+          detail::build_u4_stage_data(task, paths, cfg, stats);
+      if (u4.empty())
+      {
+        if (cfg.keep_empty)
+          for (auto& cand : task.candidates)
+            out_tensors.push_back(std::move(cand));
+        return;
+      }
+
+      detail::OrbitalAccumulators accum =
+          detail::allocate_accumulators(task, u4);
+      detail::accumulate_ls_u4(task, provider, cfg, u4, accum, stats);
+      auto cand_blocks = detail::contract_u3_and_pack(task, paths, u4, accum,
+                                                      cfg, stats);
+
+      collect_surviving_tensors_move(task, cand_blocks, cfg, out_tensors, stats);
     }
 
     // -------------------------------------------------------------------------

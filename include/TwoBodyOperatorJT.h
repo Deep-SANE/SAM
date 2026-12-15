@@ -34,17 +34,18 @@ namespace JT
 
     std::string name_;
     bool on_the_fly, symmetric_;
+    bool is_general_ = false;
 
-    // only read input file during expansion (expand_new*, expand_exist*)
+    // lazily constructed and read only during expansion (expand_new*, expand_exist*, expand_old)
     std::optional<HO::TwBME_scalar> TBME_scalar; 
     std::optional<HO::TwBME_general> TBME_general;
 
     // List of available operators
-    const std::unordered_set<std::string> known_scalar_ops = {
+    inline static const std::unordered_set<std::string> known_scalar_ops = {
       "L.L", "L.S", "CoMNumberOp", "Kinetic", "Rrel"
     };
 
-    const std::unordered_set<std::string> known_potentials = {
+    inline static const std::unordered_set<std::string> known_potentials = {
       "N2LO_EMN500_bare", "N3LO_EMN500_bare", "N4LO_EMN500_bare",
       "N3LO_EM500_bare",  "N2LO_opt_bare",    "N2LO_sat_bare", 
       "N2LO_EMN500_srg1.0", "N3LO_EMN500_srg1.0", "N4LO_EMN500_srg1.0",
@@ -55,7 +56,7 @@ namespace JT
       "N3LO_EM500_srg4.0",  "N2LO_opt_srg4.0",    "N2LO_sat_srg4.0"
     };
 
-    const std::unordered_set<std::string> known_general_ops = {
+    inline static const std::unordered_set<std::string> known_general_ops = {
       "GamowTellerMinus_2B_N3LO_EM500_bare"
     };
 
@@ -175,6 +176,10 @@ namespace JT
     // helper to scale strength of tensors for Kinetic and Rrel
     void scaleStrengths(U3xU4::MultiShellTensors_phys& tensors) const;
 
+    // Shared stream-skipping binary reader for readBinary / readBinary_MPI
+    U3xU4::MultiShellTensors_phys readBinary_impl(const std::string& filename,
+                                                  bool mpi_log);
+
     // Helpers for the J-scheme shell-quadruple expansion pipeline
     // (implemented in TwoBodyOperatorJT_expand.cpp).
     void load_tbme_if_needed();
@@ -185,6 +190,7 @@ namespace JT
         const std::vector<std::array<int, 4>>& all_na_nb_nc_nd,
         const std::vector<std::vector<std::vector<int>>>& all_inverse,
         const std::vector<std::vector<int>>& all_phase) const;
+    void populate_jscheme_task(jscheme::ShellQuadTask& task) const;
     void run_jscheme_openmp(
         const std::vector<jscheme::ShellQuadTask>& tasks,
         bool discovery, bool profile,

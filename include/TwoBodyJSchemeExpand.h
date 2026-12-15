@@ -170,7 +170,6 @@ namespace JT
     {
     private:
       const HO::TwBME_scalar& tbme_;
-      HO::OrbitsMap orbit_map_;
 
     public:
       ScalarTBMEProvider(const HO::TwBME_scalar& tbme, int max_shell);
@@ -189,7 +188,6 @@ namespace JT
     {
     private:
       const HO::TwBME_general& tbme_;
-      HO::OrbitsMap orbit_map_;
       int parity_;
 
     public:
@@ -271,6 +269,14 @@ namespace JT
     // sam::initialize_thread() has been called and each thread writes to its
     // own `out_tensors` and `stats`.
     void process_shell_quad(const ShellQuadTask& task,
+                            const JSchemeProvider& provider,
+                            const ExpandConfig& cfg,
+                            U3xU4::MultiShellTensors_phys& out_tensors,
+                            ProfileStats& stats);
+
+    // Move-consuming overload: avoids deep-copying surviving MultiShellTensor_phys
+    // candidates out of `task.candidates`.
+    void process_shell_quad(ShellQuadTask&& task,
                             const JSchemeProvider& provider,
                             const ExpandConfig& cfg,
                             U3xU4::MultiShellTensors_phys& out_tensors,

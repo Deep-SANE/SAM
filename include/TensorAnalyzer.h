@@ -1,12 +1,16 @@
 #pragma once
 
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <boost/unordered/unordered_flat_map.hpp>
 
 #include <U3xU4MultiShellTensors.h>
 
@@ -56,37 +60,85 @@ namespace sam
     return {min, max, mean, std::sqrt(sum_sq / (vs.size() - 1.0))};
   }
 
-  inline std::vector<std::pair<u3::irrep, strength_stats>> 
-  U3_tensor_analyzer(const U3xU4::MultiShellTensors_phys& tensors, 
-                                      const std::string& filename)
+  namespace detail
+  {
+    // Streaming Welford accumulator for exact mean/variance/min/max in O(1)
+    // memory per group (no duplicate vector of all tensor strengths).
+    struct WelfordStats
+    {
+      std::size_t count = 0;
+      double min = 0.0;
+      double max = 0.0;
+      double mean = 0.0;
+      double m2 = 0.0;
+
+      void add(double v)
+      {
+        if (count == 0)
+        {
+          min = v;
+          max = v;
+          mean = v;
+          m2 = 0.0;
+          count = 1;
+          return;
+        }
+        if (v < min) min = v;
+        if (v > max) max = v;
+        ++count;
+        const double delta = v - mean;
+        mean += delta / static_cast<double>(count);
+        const double delta2 = v - mean;
+        m2 += delta * delta2;
+      }
+
+      strength_stats finish() const
+      {
+        if (count == 0) return {};
+        return {min, max, mean,
+                std::sqrt(m2 / (static_cast<double>(count) - 1.0))};
+      }
+    };
+
+    inline uint64_t pack_u3_key(const u3::irrep& u)
+    {
+      return (static_cast<uint64_t>(static_cast<uint16_t>(u.lam())) << 32) |
+             (static_cast<uint64_t>(static_cast<uint16_t>(u.mu())) << 16) |
+             static_cast<uint64_t>(static_cast<uint16_t>(u.n33()));
+    }
+
+    inline uint64_t pack_u4_key(const u4::irrep& u)
+    {
+      return (static_cast<uint64_t>(static_cast<uint16_t>(u.P1())) << 48) |
+             (static_cast<uint64_t>(static_cast<uint16_t>(u.P2())) << 32) |
+             (static_cast<uint64_t>(static_cast<uint16_t>(u.P3())) << 16) |
+             static_cast<uint64_t>(static_cast<uint16_t>(u.n44()));
+    }
+  } // namespace detail
+
+  inline std::vector<std::pair<u3::irrep, strength_stats>>
+  U3_tensor_analyzer(const U3xU4::MultiShellTensors_phys& tensors,
+                     const std::string& filename)
   {
     std::vector<std::vector<double>> strengths_U3;
     std::vector<u3::irrep> U3s;
+    boost::unordered_flat_map<uint64_t, std::size_t> key_to_idx;
 
     for (const auto& tensor : tensors)
     {
-      // std::cout << tensor << std::endl;
-
-      auto U3 = tensor.getLastIrrep().u3();
-
-      std::vector<double> coeffs;
+      const auto& U3 = tensor.getLastIrrep().u3();
+      const uint64_t key = detail::pack_u3_key(U3);
+      auto [it, inserted] = key_to_idx.emplace(key, U3s.size());
+      if (inserted)
+      {
+        U3s.push_back(U3);
+        strengths_U3.emplace_back();
+      }
+      auto& dst = strengths_U3[it->second];
       for (const auto& [k, LL, z, SS, TT, strengths] : tensor.LLSSTTstrengths())
-        for (const auto& s : strengths) coeffs.push_back(s);
-
-      auto it = std::find(U3s.begin(), U3s.end(), U3);
-      if (it != U3s.end())
-      {
-        size_t index = std::distance(U3s.begin(), it);
-        strengths_U3[index].insert(strengths_U3[index].end(),
-                                   coeffs.begin(), coeffs.end());
-      }
-      else
-      {
-        U3s.push_back(std::move(U3));
-        strengths_U3.push_back(std::move(coeffs));
-      }
+        dst.insert(dst.end(), strengths.begin(), strengths.end());
     }
-    
+
     std::ofstream file(filename);
     if (!file)
     {
@@ -95,24 +147,26 @@ namespace sam
     }
 
     std::vector<std::pair<u3::irrep, strength_stats>> tensors_stats;
+    tensors_stats.reserve(U3s.size());
 
-    for (size_t id = 0; id < U3s.size(); id++)
+    for (std::size_t id = 0; id < U3s.size(); ++id)
     {
       auto stats = compute_stats(strengths_U3[id]);
       tensors_stats.emplace_back(U3s[id], stats);
 
-      file << U3s[id].n13() << "\n"
-           << U3s[id].n23() << "\n"
-           << U3s[id].n33() << "\n"
-           << stats.min << "\n"
-           << stats.max << "\n"
-           << stats.mean << "\n"
-           << stats.stdev << "\n"
-           << strengths_U3[id].size() << std::endl;
+      file << U3s[id].n13() << '\n'
+           << U3s[id].n23() << '\n'
+           << U3s[id].n33() << '\n'
+           << stats.min << '\n'
+           << stats.max << '\n'
+           << stats.mean << '\n'
+           << stats.stdev << '\n'
+           << strengths_U3[id].size() << '\n';
 
       for (const auto& c : strengths_U3[id])
-        file << c << std::endl;
-      file << "\n";
+        file << c << '\n';
+      file << '\n';
+      std::vector<double>().swap(strengths_U3[id]);
     }
     file.close();
 
@@ -122,75 +176,57 @@ namespace sam
   inline std::vector<std::pair<u3::irrep, strength_stats>>
   U3_tensor_analyzer(const U3xU4::MultiShellTensors_phys& tensors)
   {
-    std::vector<std::vector<double>> strengths_U3;
     std::vector<u3::irrep> U3s;
+    std::vector<detail::WelfordStats> acc;
+    boost::unordered_flat_map<uint64_t, std::size_t> key_to_idx;
 
     for (const auto& tensor : tensors)
     {
-      // std::cout << tensor << std::endl;
-
-      auto U3 = tensor.getLastIrrep().u3();
-
-      std::vector<double> coeffs;
+      const auto& U3 = tensor.getLastIrrep().u3();
+      const uint64_t key = detail::pack_u3_key(U3);
+      auto [it, inserted] = key_to_idx.emplace(key, U3s.size());
+      if (inserted)
+      {
+        U3s.push_back(U3);
+        acc.emplace_back();
+      }
+      auto& st = acc[it->second];
       for (const auto& [k, LL, z, SS, TT, strengths] : tensor.LLSSTTstrengths())
-        for (const auto& s : strengths) coeffs.push_back(s);
-
-      auto it = std::find(U3s.begin(), U3s.end(), U3);
-      if (it != U3s.end())
-      {
-        size_t index = std::distance(U3s.begin(), it);
-        strengths_U3[index].insert(strengths_U3[index].end(),
-                                   coeffs.begin(), coeffs.end());
-      }
-      else
-      {
-        U3s.push_back(std::move(U3));
-        strengths_U3.push_back(std::move(coeffs));
-      }
+        for (double s : strengths) st.add(s);
     }
 
     std::vector<std::pair<u3::irrep, strength_stats>> tensors_stats;
+    tensors_stats.reserve(U3s.size());
 
-    for (size_t id = 0; id < U3s.size(); id++)
-    {
-      auto stats = compute_stats(strengths_U3[id]);
-      tensors_stats.emplace_back(U3s[id], stats);
-    }
+    for (std::size_t id = 0; id < U3s.size(); ++id)
+      tensors_stats.emplace_back(U3s[id], acc[id].finish());
 
     return tensors_stats;
   }
 
   inline std::vector<std::pair<u4::irrep, strength_stats>>
-  U4_tensor_analyzer(const U3xU4::MultiShellTensors_phys& tensors, 
-                                      const std::string& filename)
+  U4_tensor_analyzer(const U3xU4::MultiShellTensors_phys& tensors,
+                     const std::string& filename)
   {
     std::vector<std::vector<double>> strengths_U4;
     std::vector<u4::irrep> U4s;
+    boost::unordered_flat_map<uint64_t, std::size_t> key_to_idx;
 
     for (const auto& tensor : tensors)
     {
-      // std::cout << tensor << std::endl;
-
-      auto U4 = tensor.getLastIrrep().u4();
-
-      std::vector<double> coeffs;
+      const auto& U4 = tensor.getLastIrrep().u4();
+      const uint64_t key = detail::pack_u4_key(U4);
+      auto [it, inserted] = key_to_idx.emplace(key, U4s.size());
+      if (inserted)
+      {
+        U4s.push_back(U4);
+        strengths_U4.emplace_back();
+      }
+      auto& dst = strengths_U4[it->second];
       for (const auto& [k, LL, z, SS, TT, strengths] : tensor.LLSSTTstrengths())
-        for (const auto& s : strengths) coeffs.push_back(s);
-
-      auto it = std::find(U4s.begin(), U4s.end(), U4);
-      if (it != U4s.end())
-      {
-        size_t index = std::distance(U4s.begin(), it);
-        strengths_U4[index].insert(strengths_U4[index].end(),
-                                   coeffs.begin(), coeffs.end());
-      }
-      else
-      {
-        U4s.push_back(std::move(U4));
-        strengths_U4.push_back(std::move(coeffs));
-      }
+        dst.insert(dst.end(), strengths.begin(), strengths.end());
     }
-    
+
     std::ofstream file(filename);
     if (!file)
     {
@@ -199,25 +235,27 @@ namespace sam
     }
 
     std::vector<std::pair<u4::irrep, strength_stats>> tensors_stats;
+    tensors_stats.reserve(U4s.size());
 
-    for (size_t id = 0; id < U4s.size(); id++)
+    for (std::size_t id = 0; id < U4s.size(); ++id)
     {
       auto stats = compute_stats(strengths_U4[id]);
       tensors_stats.emplace_back(U4s[id], stats);
 
-      file << U4s[id].n14() << "\n"
-           << U4s[id].n24() << "\n"
-           << U4s[id].n34() << "\n"
-           << U4s[id].n44() << "\n"
-           << stats.min << "\n"
-           << stats.max << "\n"
-           << stats.mean << "\n"
-           << stats.stdev << "\n"
-           << strengths_U4[id].size() << std::endl;
+      file << U4s[id].n14() << '\n'
+           << U4s[id].n24() << '\n'
+           << U4s[id].n34() << '\n'
+           << U4s[id].n44() << '\n'
+           << stats.min << '\n'
+           << stats.max << '\n'
+           << stats.mean << '\n'
+           << stats.stdev << '\n'
+           << strengths_U4[id].size() << '\n';
 
       for (const auto& c : strengths_U4[id])
-        file << c << std::endl;
-      file << "\n";
+        file << c << '\n';
+      file << '\n';
+      std::vector<double>().swap(strengths_U4[id]);
     }
     file.close();
 
@@ -227,72 +265,58 @@ namespace sam
   inline std::vector<std::pair<u4::irrep, strength_stats>>
   U4_tensor_analyzer(const U3xU4::MultiShellTensors_phys& tensors)
   {
-    std::vector<std::vector<double>> strengths_U4;
     std::vector<u4::irrep> U4s;
+    std::vector<detail::WelfordStats> acc;
+    boost::unordered_flat_map<uint64_t, std::size_t> key_to_idx;
 
     for (const auto& tensor : tensors)
     {
-      // std::cout << tensor << std::endl;
-
-      auto U4 = tensor.getLastIrrep().u4();
-
-      std::vector<double> coeffs;
+      const auto& U4 = tensor.getLastIrrep().u4();
+      const uint64_t key = detail::pack_u4_key(U4);
+      auto [it, inserted] = key_to_idx.emplace(key, U4s.size());
+      if (inserted)
+      {
+        U4s.push_back(U4);
+        acc.emplace_back();
+      }
+      auto& st = acc[it->second];
       for (const auto& [k, LL, z, SS, TT, strengths] : tensor.LLSSTTstrengths())
-        for (const auto& s : strengths) coeffs.push_back(s);
-
-      auto it = std::find(U4s.begin(), U4s.end(), U4);
-      if (it != U4s.end())
-      {
-        size_t index = std::distance(U4s.begin(), it);
-        strengths_U4[index].insert(strengths_U4[index].end(),
-                                   coeffs.begin(), coeffs.end());
-      }
-      else
-      {
-        U4s.push_back(std::move(U4));
-        strengths_U4.push_back(std::move(coeffs));
-      }
+        for (double s : strengths) st.add(s);
     }
 
     std::vector<std::pair<u4::irrep, strength_stats>> tensors_stats;
+    tensors_stats.reserve(U4s.size());
 
-    for (size_t id = 0; id < U4s.size(); id++)
-    {
-      auto stats = compute_stats(strengths_U4[id]);
-      tensors_stats.emplace_back(U4s[id], stats);
-    }
+    for (std::size_t id = 0; id < U4s.size(); ++id)
+      tensors_stats.emplace_back(U4s[id], acc[id].finish());
 
     return tensors_stats;
   }
 
-  inline std::vector<std::pair<int, strength_stats>> 
-  LL_tensor_analyzer(const U3xU4::MultiShellTensors_phys& tensors, 
-                                      const std::string& filename)
+  inline std::vector<std::pair<int, strength_stats>>
+  LL_tensor_analyzer(const U3xU4::MultiShellTensors_phys& tensors,
+                     const std::string& filename)
   {
     std::vector<std::vector<double>> strengths_LL;
     std::vector<int> LLs;
+    boost::unordered_flat_map<int, std::size_t> key_to_idx;
 
     for (const auto& tensor : tensors)
     {
-      // std::cout << tensor << std::endl;
-
       for (const auto& [k, LL, z, SS, TT, strengths] : tensor.LLSSTTstrengths())
       {
-        auto it = std::find(LLs.begin(), LLs.end(), LL);
-        if (it != LLs.end())
+        const int key = static_cast<int>(LL);
+        auto [it, inserted] = key_to_idx.emplace(key, LLs.size());
+        if (inserted)
         {
-          size_t index = std::distance(LLs.begin(), it);
-          strengths_LL[index].insert(strengths_LL[index].end(),
-                                     strengths.begin(), strengths.end());
+          LLs.push_back(key);
+          strengths_LL.emplace_back();
         }
-        else
-        {
-          LLs.push_back(LL);
-          strengths_LL.push_back(std::move(strengths));
-        } 
+        auto& dst = strengths_LL[it->second];
+        dst.insert(dst.end(), strengths.begin(), strengths.end());
       }
     }
-    
+
     std::ofstream file(filename);
     if (!file)
     {
@@ -301,94 +325,86 @@ namespace sam
     }
 
     std::vector<std::pair<int, strength_stats>> tensors_stats;
+    tensors_stats.reserve(LLs.size());
 
-    for (size_t id = 0; id < LLs.size(); id++)
+    for (std::size_t id = 0; id < LLs.size(); ++id)
     {
       auto stats = compute_stats(strengths_LL[id]);
       tensors_stats.emplace_back(LLs[id], stats);
 
-      file << LLs[id] << "\n"
-           << stats.min << "\n"
-           << stats.max << "\n"
-           << stats.mean << "\n"
-           << stats.stdev << "\n"
-           << strengths_LL[id].size() << std::endl;
+      file << LLs[id] << '\n'
+           << stats.min << '\n'
+           << stats.max << '\n'
+           << stats.mean << '\n'
+           << stats.stdev << '\n'
+           << strengths_LL[id].size() << '\n';
 
       for (const auto& c : strengths_LL[id])
-        file << c << std::endl;
-      file << "\n";
+        file << c << '\n';
+      file << '\n';
+      std::vector<double>().swap(strengths_LL[id]);
     }
     file.close();
 
     return tensors_stats;
   }
 
-  inline std::vector<std::pair<int, strength_stats>> 
+  inline std::vector<std::pair<int, strength_stats>>
   LL_tensor_analyzer(const U3xU4::MultiShellTensors_phys& tensors)
   {
-    std::vector<std::vector<double>> strengths_LL;
     std::vector<int> LLs;
+    std::vector<detail::WelfordStats> acc;
+    boost::unordered_flat_map<int, std::size_t> key_to_idx;
 
     for (const auto& tensor : tensors)
     {
-      // std::cout << tensor << std::endl;
-
       for (const auto& [k, LL, z, SS, TT, strengths] : tensor.LLSSTTstrengths())
       {
-        auto it = std::find(LLs.begin(), LLs.end(), LL);
-        if (it != LLs.end())
+        const int key = static_cast<int>(LL);
+        auto [it, inserted] = key_to_idx.emplace(key, LLs.size());
+        if (inserted)
         {
-          size_t index = std::distance(LLs.begin(), it);
-          strengths_LL[index].insert(strengths_LL[index].end(),
-                                     strengths.begin(), strengths.end());
+          LLs.push_back(key);
+          acc.emplace_back();
         }
-        else
-        {
-          LLs.push_back(LL);
-          strengths_LL.push_back(std::move(strengths));
-        } 
+        auto& st = acc[it->second];
+        for (double s : strengths) st.add(s);
       }
     }
 
     std::vector<std::pair<int, strength_stats>> tensors_stats;
+    tensors_stats.reserve(LLs.size());
 
-    for (size_t id = 0; id < LLs.size(); id++)
-    {
-      auto stats = compute_stats(strengths_LL[id]);
-      tensors_stats.emplace_back(LLs[id], stats);
-    }
+    for (std::size_t id = 0; id < LLs.size(); ++id)
+      tensors_stats.emplace_back(LLs[id], acc[id].finish());
 
     return tensors_stats;
   }
 
-  inline std::vector<std::pair<int, strength_stats>> 
-  SS_tensor_analyzer(const U3xU4::MultiShellTensors_phys& tensors, 
-                                      const std::string& filename)
+  inline std::vector<std::pair<int, strength_stats>>
+  SS_tensor_analyzer(const U3xU4::MultiShellTensors_phys& tensors,
+                     const std::string& filename)
   {
     std::vector<std::vector<double>> strengths_SS;
     std::vector<int> SSs;
+    boost::unordered_flat_map<int, std::size_t> key_to_idx;
 
     for (const auto& tensor : tensors)
     {
-      // std::cout << tensor << std::endl;
-
       for (const auto& [k, LL, z, SS, TT, strengths] : tensor.LLSSTTstrengths())
       {
-        auto it = std::find(SSs.begin(), SSs.end(), SS);
-        if (it != SSs.end())
+        const int key = static_cast<int>(SS);
+        auto [it, inserted] = key_to_idx.emplace(key, SSs.size());
+        if (inserted)
         {
-          size_t index = std::distance(SSs.begin(), it);
-          strengths_SS[index].insert(strengths_SS[index].end(),
-                                     strengths.begin(), strengths.end());
+          SSs.push_back(key);
+          strengths_SS.emplace_back();
         }
-        else
-        {
-          SSs.push_back(SS);
-          strengths_SS.push_back(std::move(strengths));
-        } 
+        auto& dst = strengths_SS[it->second];
+        dst.insert(dst.end(), strengths.begin(), strengths.end());
       }
     }
-    
+
     std::ofstream file(filename);
     if (!file)
     {
@@ -397,94 +413,86 @@ namespace sam
     }
 
     std::vector<std::pair<int, strength_stats>> tensors_stats;
+    tensors_stats.reserve(SSs.size());
 
-    for (size_t id = 0; id < SSs.size(); id++)
+    for (std::size_t id = 0; id < SSs.size(); ++id)
     {
       auto stats = compute_stats(strengths_SS[id]);
       tensors_stats.emplace_back(SSs[id], stats);
 
-      file << SSs[id] << "\n"
-           << stats.min << "\n"
-           << stats.max << "\n"
-           << stats.mean << "\n"
-           << stats.stdev << "\n"
-           << strengths_SS[id].size() << std::endl;
+      file << SSs[id] << '\n'
+           << stats.min << '\n'
+           << stats.max << '\n'
+           << stats.mean << '\n'
+           << stats.stdev << '\n'
+           << strengths_SS[id].size() << '\n';
 
       for (const auto& c : strengths_SS[id])
-        file << c << std::endl;
-      file << "\n";
+        file << c << '\n';
+      file << '\n';
+      std::vector<double>().swap(strengths_SS[id]);
     }
     file.close();
 
     return tensors_stats;
   }
 
-  inline std::vector<std::pair<int, strength_stats>> 
+  inline std::vector<std::pair<int, strength_stats>>
   SS_tensor_analyzer(const U3xU4::MultiShellTensors_phys& tensors)
   {
-    std::vector<std::vector<double>> strengths_SS;
     std::vector<int> SSs;
+    std::vector<detail::WelfordStats> acc;
+    boost::unordered_flat_map<int, std::size_t> key_to_idx;
 
     for (const auto& tensor : tensors)
     {
-      // std::cout << tensor << std::endl;
-
       for (const auto& [k, LL, z, SS, TT, strengths] : tensor.LLSSTTstrengths())
       {
-        auto it = std::find(SSs.begin(), SSs.end(), SS);
-        if (it != SSs.end())
+        const int key = static_cast<int>(SS);
+        auto [it, inserted] = key_to_idx.emplace(key, SSs.size());
+        if (inserted)
         {
-          size_t index = std::distance(SSs.begin(), it);
-          strengths_SS[index].insert(strengths_SS[index].end(),
-                                     strengths.begin(), strengths.end());
+          SSs.push_back(key);
+          acc.emplace_back();
         }
-        else
-        {
-          SSs.push_back(SS);
-          strengths_SS.push_back(std::move(strengths));
-        } 
+        auto& st = acc[it->second];
+        for (double s : strengths) st.add(s);
       }
     }
 
     std::vector<std::pair<int, strength_stats>> tensors_stats;
+    tensors_stats.reserve(SSs.size());
 
-    for (size_t id = 0; id < SSs.size(); id++)
-    {
-      auto stats = compute_stats(strengths_SS[id]);
-      tensors_stats.emplace_back(SSs[id], stats);
-    }
+    for (std::size_t id = 0; id < SSs.size(); ++id)
+      tensors_stats.emplace_back(SSs[id], acc[id].finish());
 
     return tensors_stats;
   }
 
-  inline std::vector<std::pair<int, strength_stats>> 
-  TT_tensor_analyzer(const U3xU4::MultiShellTensors_phys& tensors, 
-                                      const std::string& filename)
+  inline std::vector<std::pair<int, strength_stats>>
+  TT_tensor_analyzer(const U3xU4::MultiShellTensors_phys& tensors,
+                     const std::string& filename)
   {
     std::vector<std::vector<double>> strengths_TT;
     std::vector<int> TTs;
+    boost::unordered_flat_map<int, std::size_t> key_to_idx;
 
     for (const auto& tensor : tensors)
     {
-      // std::cout << tensor << std::endl;
-
       for (const auto& [k, LL, z, SS, TT, strengths] : tensor.LLSSTTstrengths())
       {
-        auto it = std::find(TTs.begin(), TTs.end(), TT);
-        if (it != TTs.end())
+        const int key = static_cast<int>(TT);
+        auto [it, inserted] = key_to_idx.emplace(key, TTs.size());
+        if (inserted)
         {
-          size_t index = std::distance(TTs.begin(), it);
-          strengths_TT[index].insert(strengths_TT[index].end(),
-                                     strengths.begin(), strengths.end());
+          TTs.push_back(key);
+          strengths_TT.emplace_back();
         }
-        else
-        {
-          TTs.push_back(TT);
-          strengths_TT.push_back(std::move(strengths));
-        } 
+        auto& dst = strengths_TT[it->second];
+        dst.insert(dst.end(), strengths.begin(), strengths.end());
       }
     }
-    
+
     std::ofstream file(filename);
     if (!file)
     {
@@ -493,62 +501,58 @@ namespace sam
     }
 
     std::vector<std::pair<int, strength_stats>> tensors_stats;
+    tensors_stats.reserve(TTs.size());
 
-    for (size_t id = 0; id < TTs.size(); id++)
+    for (std::size_t id = 0; id < TTs.size(); ++id)
     {
       auto stats = compute_stats(strengths_TT[id]);
       tensors_stats.emplace_back(TTs[id], stats);
 
-      file << TTs[id] << "\n"
-           << stats.min << "\n"
-           << stats.max << "\n"
-           << stats.mean << "\n"
-           << stats.stdev << "\n"
-           << strengths_TT[id].size() << std::endl;
+      file << TTs[id] << '\n'
+           << stats.min << '\n'
+           << stats.max << '\n'
+           << stats.mean << '\n'
+           << stats.stdev << '\n'
+           << strengths_TT[id].size() << '\n';
 
       for (const auto& c : strengths_TT[id])
-        file << c << std::endl;
-      file << "\n";
+        file << c << '\n';
+      file << '\n';
+      std::vector<double>().swap(strengths_TT[id]);
     }
     file.close();
 
     return tensors_stats;
   }
 
-  inline std::vector<std::pair<int, strength_stats>> 
+  inline std::vector<std::pair<int, strength_stats>>
   TT_tensor_analyzer(const U3xU4::MultiShellTensors_phys& tensors)
   {
-    std::vector<std::vector<double>> strengths_TT;
     std::vector<int> TTs;
+    std::vector<detail::WelfordStats> acc;
+    boost::unordered_flat_map<int, std::size_t> key_to_idx;
 
     for (const auto& tensor : tensors)
     {
-      // std::cout << tensor << std::endl;
-
       for (const auto& [k, LL, z, SS, TT, strengths] : tensor.LLSSTTstrengths())
       {
-        auto it = std::find(TTs.begin(), TTs.end(), TT);
-        if (it != TTs.end())
+        const int key = static_cast<int>(TT);
+        auto [it, inserted] = key_to_idx.emplace(key, TTs.size());
+        if (inserted)
         {
-          size_t index = std::distance(TTs.begin(), it);
-          strengths_TT[index].insert(strengths_TT[index].end(),
-                                     strengths.begin(), strengths.end());
+          TTs.push_back(key);
+          acc.emplace_back();
         }
-        else
-        {
-          TTs.push_back(TT);
-          strengths_TT.push_back(std::move(strengths));
-        } 
+        auto& st = acc[it->second];
+        for (double s : strengths) st.add(s);
       }
     }
 
     std::vector<std::pair<int, strength_stats>> tensors_stats;
+    tensors_stats.reserve(TTs.size());
 
-    for (size_t id = 0; id < TTs.size(); id++)
-    {
-      auto stats = compute_stats(strengths_TT[id]);
-      tensors_stats.emplace_back(TTs[id], stats);
-    }
+    for (std::size_t id = 0; id < TTs.size(); ++id)
+      tensors_stats.emplace_back(TTs[id], acc[id].finish());
 
     return tensors_stats;
   }

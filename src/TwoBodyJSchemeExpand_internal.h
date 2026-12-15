@@ -103,8 +103,15 @@ namespace JT
         std::vector<int> cand_u3_idx;
         std::vector<int> cand_u4_idx;
 
-        // within one shell quadruple, (u3_path_idx, u4_path_idx) is unique
-        std::map<std::pair<int, int>, int> pair_to_cand;
+        // within one shell quadruple, (u3_path_idx, u4_path_idx) is unique;
+        // flat dense table indexed by (u3_idx * n_u4 + u4_idx), -1 if absent.
+        int n_u4 = 0;
+        std::vector<int> pair_to_cand;
+
+        int find_cand(int i3, int i4) const
+        {
+          return pair_to_cand[static_cast<std::size_t>(i3) * n_u4 + i4];
+        }
       };
 
       // -----------------------------------------------------------------------
@@ -224,7 +231,7 @@ namespace JT
       contract_u3_and_pack(const ShellQuadTask& task,
                            const PathTables& paths,
                            const U4StageData& u4,
-                           const OrbitalAccumulators& accum,
+                           OrbitalAccumulators& accum,
                            const ExpandConfig& cfg,
                            ProfileStats& stats);
 

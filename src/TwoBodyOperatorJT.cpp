@@ -52,14 +52,14 @@ namespace JT
     else if (known_potentials.count(name))
     {
       TT_ = -1;
-      TBME_scalar.emplace(name, hw, Nmax, valenceShell, maxShell);
       on_the_fly = false;
+      is_general_ = false;
     }
     else if (known_general_ops.count(name))
     {
-      TBME_general.emplace(name, hw, Nmax, valenceShell, maxShell);
       on_the_fly = false;
       symmetric_ = false;
+      is_general_ = true;
 
       if (name.find("GamowTellerMinus") != std::string::npos)
       {
@@ -80,9 +80,7 @@ namespace JT
 
       TT_ = -1;
       on_the_fly = false;
-
-      TBME_scalar.emplace(name, hw, Nmax, valenceShell, maxShell);
-      // TBME_general.emplace(name, hw, Nmax, valenceShell, maxShell);   
+      is_general_ = false;
     }
   }
 
@@ -183,11 +181,24 @@ namespace JT
 #endif
   }
 
-  // Read from binary file
-  U3xU4::MultiShellTensors_phys TwoBodyOperator::readBinary(
-    const std::string& filename)
+  // Read from binary file (shared implementation for readBinary / readBinary_MPI).
+  // When filtering (Nmax_ < file maxShell, valenceShell_ > 0, or maxShell_ < file
+  // maxShell), peeks Gammas_ shells/ads/ats from the stream first and skips
+  // rejected records in-place without constructing MultiShellTensor_phys or
+  // SingleShellTensor objects, and avoids over-reserving n_tensors.
+  U3xU4::MultiShellTensors_phys TwoBodyOperator::readBinary_impl(
+    const std::string& filename, bool mpi_log)
   {
-    std::ifstream s(filename, std::ios::binary);
+    int mpi_rank = 0;
+#ifdef USE_MPI
+    MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
+#endif
+
+    // 256 KiB read buffer keeps small backward seekg() on kept tensors in-RAM.
+    std::vector<char> io_buf(1u << 18);
+    std::ifstream s;
+    s.rdbuf()->pubsetbuf(io_buf.data(), static_cast<std::streamsize>(io_buf.size()));
+    s.open(filename, std::ios::binary);
     if (!s)
       throw std::runtime_error("Failed to open file for reading: " + filename);
 
@@ -203,123 +214,151 @@ namespace JT
                                      maxShell_ + valenceShell_,
                                      "TwoBodyOperatorJT");
 
+    if (mpi_log)
+    {
+      std::cerr << "Start reading " << name_ 
+                << " from binary file with capacity maxShell = " 
+                << static_cast<int>(maxShell) << " on rank " << mpi_rank << std::endl;
+    }
+    else
+    {
 #ifdef USE_MPI
-    int mpi_rank = 0;
-    MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
-
-    std::cerr << "Start reading " << name_ 
-              << " from binary file with capacity maxShell = " 
-              << static_cast<int>(maxShell) << " on rank " << mpi_rank << std::endl;
+      std::cerr << "Start reading " << name_ 
+                << " from binary file with capacity maxShell = " 
+                << static_cast<int>(maxShell) << " on rank " << mpi_rank << std::endl;
 #else
-    std::cout << "Start reading " << name_ 
-              << " from binary file with capacity maxShell = " 
-              << static_cast<int>(maxShell) << std::endl;
+      std::cout << "Start reading " << name_ 
+                << " from binary file with capacity maxShell = " 
+                << static_cast<int>(maxShell) << std::endl;
 #endif
+    }
 
     // Read number of tensors
     size_t n_tensors;
     utils::readBinary(s, n_tensors);
 
+    const bool full_read =
+        (valenceShell_ == 0 && Nmax_ >= maxShell && maxShell_ >= maxShell);
+
     U3xU4::MultiShellTensors_phys tensors;
-    tensors.reserve(n_tensors);
+    if (full_read) tensors.reserve(n_tensors);
+
+    auto skip_remainder = [&](std::istream& in)
+    {
+      size_t n_Omegas = 0;
+      utils::readBinary(in, n_Omegas);
+      // OmegaElement = U3xU4::irrep (7B) + rhomax (1B) + etamax (1B) = 9B;
+      // followed by MMT_, JJ_, MMJ_ (3B).
+      in.ignore(static_cast<std::streamsize>(n_Omegas * 9 + 3));
+
+      size_t cnt = 0;
+      utils::readBinary(in, cnt);
+      for (size_t b = 0; b < cnt; ++b)
+      {
+        in.ignore(5); // kappamax, LL, zetamax, SS, TT
+        size_t cnt_strength = 0;
+        utils::readBinary(in, cnt_strength);
+        in.ignore(static_cast<std::streamsize>(cnt_strength * sizeof(double)));
+      }
+    };
 
     for (size_t i = 0; i < n_tensors; ++i)
-    { 
+    {
+      if (!full_read)
+      {
+        const std::streampos tensor_start = s.tellg();
+        size_t n_Gammas = 0;
+        utils::readBinary(s, n_Gammas);
+
+        bool reject = false;
+        int ab_Nhw = 0, cd_Nhw = 0, shift_quanta = 0, ads_tot = 0, ats_tot = 0;
+        for (size_t g = 0; g < n_Gammas; ++g)
+        {
+          s.ignore(7); // U3xU4::irrep (3B + 4B)
+          uint8_t shell = 0, ads = 0, ats = 0;
+          utils::readBinary(s, shell);
+          s.ignore(2); // rho0max, eta0max
+          utils::readBinary(s, ads);
+          utils::readBinary(s, ats);
+          const std::streamsize om_bytes = static_cast<std::streamsize>(
+              (std::max(0, static_cast<int>(ads) - 1) +
+               std::max(0, static_cast<int>(ats) - 1)) * 7);
+          if (om_bytes > 0) s.ignore(om_bytes);
+
+          const int sh = static_cast<int>(shell);
+          if (sh > static_cast<int>(maxShell_)) reject = true;
+          const int exc = (sh > static_cast<int>(valenceShell_))
+                              ? (sh - static_cast<int>(valenceShell_))
+                              : 0;
+          ab_Nhw += exc * static_cast<int>(ads);
+          cd_Nhw += exc * static_cast<int>(ats);
+          shift_quanta += sh * (static_cast<int>(ads) - static_cast<int>(ats));
+          ads_tot += static_cast<int>(ads);
+          ats_tot += static_cast<int>(ats);
+        }
+
+        // Clamped pair excitation and shell cutoff matching HOmes.cpp and
+        // GenerateAllCombinationsHOShells: no basis state occupies shells
+        // beyond maxShell_, nor carries > Nmax_ quanta above valenceShell_.
+        if (reject || ab_Nhw > static_cast<int>(Nmax_) ||
+            cd_Nhw > static_cast<int>(Nmax_) ||
+            std::abs(shift_quanta) > static_cast<int>(Nmax_))
+        {
+          skip_remainder(s);
+          continue;
+        }
+        assert(ads_tot == 2);
+        assert(ats_tot == 2);
+        s.seekg(tensor_start);
+      }
+
       U3xU4::MultiShellTensor_phys tensor(HO_labels_);
       tensor.readBinary(s);
 
-      int ab_Nhw = 0, cd_Nhw = 0, ads = 0, ats = 0;
-      for (const auto& G : tensor.Gammas())
+      if (full_read)
       {
-        ab_Nhw += ((G.shell() - valenceShell_) * G.num_ads());
-        cd_Nhw += ((G.shell() - valenceShell_) * G.num_ats());
-
-        ads += G.num_ads();
-        ats += G.num_ats();
+        int ads = 0, ats = 0;
+        for (const auto& G : tensor.Gammas())
+        {
+          ads += G.num_ads();
+          ats += G.num_ats();
+        }
+        assert(ads == 2);
+        assert(ats == 2);
       }
-      
-      // number of quanta shifted by a+'s and a-'s cannot exceed Nmax
-      if (ab_Nhw > Nmax_ || cd_Nhw > Nmax_ || abs(ab_Nhw - cd_Nhw) > Nmax_) 
-        continue;
-
-      assert(ads == 2);
-      assert(ats == 2);
 
       tensors.push_back(std::move(tensor));
     }
 
+    if (!full_read) tensors.shrink_to_fit();
+
+    if (mpi_log)
+    {
+      std::cerr << "Finish reading from binary file on rank " << mpi_rank << std::endl;
+    }
+    else
+    {
 #ifdef USE_MPI
-    std::cerr << "Finish reading to binary file on rank " << mpi_rank << std::endl;
+      std::cerr << "Finish reading to binary file on rank " << mpi_rank << std::endl;
 #else
-    std::cout << "Finish reading to binary file" << std::endl;
+      std::cout << "Finish reading to binary file" << std::endl;
 #endif
+    }
 
     scaleStrengths(tensors);
     return tensors;
   }
 
+  U3xU4::MultiShellTensors_phys TwoBodyOperator::readBinary(
+    const std::string& filename)
+  {
+    return readBinary_impl(filename, false);
+  }
+
   U3xU4::MultiShellTensors_phys TwoBodyOperator::readBinary_MPI(
     const std::string& filename)
   {
-    int mpi_rank = 0;
-    MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
-
-    std::ifstream s(filename, std::ios::binary);
-    if (!s)
-      throw std::runtime_error("Failed to open file for reading: " + filename);
-
-    HO::qn_t maxShell; /* = Nmax */
-    utils::readBinary(s, maxShell);
-
-    // stop if the file does not reach this calculation's shells. A file
-    // expanded with Nmax = maxShell = M holds the pairs of total quanta <= M;
-    // a calculation with valence shell v and Nmax needs pairs up to
-    // 2v + Nmax = maxShell_ + valenceShell_ quanta.
-    if (maxShell_ + valenceShell_ > maxShell)
-      sam::throw_expansion_too_small(filename, maxShell,
-                                     maxShell_ + valenceShell_,
-                                     "TwoBodyOperatorJT");
-
-    std::cerr << "Start reading " << name_ 
-              << " from binary file with capacity maxShell = " 
-              << static_cast<int>(maxShell) << " on rank " << mpi_rank << std::endl;
-
-    // Read number of tensors
-    size_t n_tensors;
-    utils::readBinary(s, n_tensors);
-
-    U3xU4::MultiShellTensors_phys tensors;
-    tensors.reserve(n_tensors);
-
-    for (size_t i = 0; i < n_tensors; ++i)
-    { 
-      U3xU4::MultiShellTensor_phys tensor(HO_labels_);
-      tensor.readBinary(s);
-
-      int ab_Nhw = 0, cd_Nhw = 0, ads = 0, ats = 0;
-      for (const auto& G : tensor.Gammas())
-      {
-        ab_Nhw += ((G.shell() - valenceShell_) * G.num_ads());
-        cd_Nhw += ((G.shell() - valenceShell_) * G.num_ats());
-
-        ads += G.num_ads();
-        ats += G.num_ats();
-      }
-      
-      // number of quanta shifted by a+'s and a-'s cannot exceed Nmax
-      if (ab_Nhw > Nmax_ || cd_Nhw > Nmax_ || abs(ab_Nhw - cd_Nhw) > Nmax_) 
-        continue;
-
-      assert(ads == 2);
-      assert(ats == 2);
-
-      tensors.push_back(std::move(tensor));
-    }
-
-    std::cerr << "Finish reading from binary file on rank " << mpi_rank << std::endl;
-
-    scaleStrengths(tensors);
-    return tensors;
+    return readBinary_impl(filename, true);
   }
 
   // Matrix representation

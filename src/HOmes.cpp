@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -186,6 +187,12 @@ namespace HO
     return;
   }
 
+  void OBME_scalar::clear()
+  {
+    decltype(me_map)().swap(me_map);
+    nlj_map.clear();
+  }
+
   double OBME_scalar::getME(
       qn_t ea, qn_t lla, qn_t jja, qn_t mmja, qn_t mmta, 
       qn_t eb, qn_t llb, qn_t jjb, qn_t mmjb, qn_t mmtb) const
@@ -220,7 +227,13 @@ namespace HO
 
   //////////// Class TwBME_scalar /////////////
   TwBME_scalar::TwBME_scalar()
-      : me_map(),
+      : channels_(),
+        channel_npairs_(),
+        pair_span_(),
+        pair_J_idx_(),
+        n_orbs_(0),
+        max_J_(0),
+        num_mes_(0),
         orbit_map(),
         name_(""),
         hw_(0),
@@ -228,6 +241,166 @@ namespace HO
         valenceShell_(0),
         maxShell_(0)
   { }
+
+  void TwBME_scalar::init_channels()
+  {
+    clear();
+
+    const size_t total_orbs = orbit_map.num_orbits();
+    uint16_t max_active_orb = 0;
+    for (size_t a = 1; a <= total_orbs; ++a)
+    {
+      if (orbit_map.getOrbit(static_cast<int>(a)).shell() <= maxShell_)
+        max_active_orb = static_cast<uint16_t>(a);
+    }
+    n_orbs_ = max_active_orb;
+    max_J_ = static_cast<qn_t>(2 * maxShell_ + 1);
+
+    const size_t n_ch = static_cast<size_t>(max_J_ + 1) * 6;
+    channels_.assign(n_ch, {});
+    channel_npairs_.assign(n_ch, 0);
+    pair_span_.assign(static_cast<size_t>(n_orbs_) * n_orbs_, PairSpan{});
+
+    // Pass 1: count total J slots so pair_J_idx_ is allocated once.
+    size_t total_j_slots = 0;
+    for (uint16_t u = 1; u <= n_orbs_; ++u)
+    {
+      const auto& ou = orbit_map.getOrbit(u);
+      const qn_t eu = ou.shell();
+      if (eu > maxShell_) continue;
+      const int u_nhw = (eu > valenceShell_) ? (eu - valenceShell_) : 0;
+
+      for (uint16_t v = 1; v <= n_orbs_; ++v)
+      {
+        const auto& ov = orbit_map.getOrbit(v);
+        // Canonical ordering: pn has proton first; pp/nn has u >= v.
+        if (ou.mmt_ == ov.mmt_)
+        {
+          if (u < v) continue;
+        }
+        else if (!(ou.mmt_ == -1 && ov.mmt_ == 1))
+        {
+          continue;
+        }
+
+        const qn_t ev = ov.shell();
+        if (ev > maxShell_) continue;
+        const int v_nhw = (ev > valenceShell_) ? (ev - valenceShell_) : 0;
+        if (u_nhw + v_nhw > Nmax_) continue;
+
+        const int jmin = std::abs(ou.jj_ - ov.jj_) / 2;
+        const int jmax = (ou.jj_ + ov.jj_) / 2;
+        total_j_slots += static_cast<size_t>(jmax - jmin + 1);
+      }
+    }
+    pair_J_idx_.assign(total_j_slots, kInvalidPair);
+
+    // Pass 2: assign dense per-channel pair indices to canonical (u, v, J).
+    uint32_t cursor = 0;
+    for (uint16_t u = 1; u <= n_orbs_; ++u)
+    {
+      const auto& ou = orbit_map.getOrbit(u);
+      const qn_t eu = ou.shell();
+      if (eu > maxShell_) continue;
+      const int u_nhw = (eu > valenceShell_) ? (eu - valenceShell_) : 0;
+
+      for (uint16_t v = 1; v <= n_orbs_; ++v)
+      {
+        const auto& ov = orbit_map.getOrbit(v);
+        if (ou.mmt_ == ov.mmt_)
+        {
+          if (u < v) continue;
+        }
+        else if (!(ou.mmt_ == -1 && ov.mmt_ == 1))
+        {
+          continue;
+        }
+
+        const qn_t ev = ov.shell();
+        if (ev > maxShell_) continue;
+        const int v_nhw = (ev > valenceShell_) ? (ev - valenceShell_) : 0;
+        if (u_nhw + v_nhw > Nmax_) continue;
+
+        const int jmin = std::abs(ou.jj_ - ov.jj_) / 2;
+        const int jmax = (ou.jj_ + ov.jj_) / 2;
+        const int par = (ou.l_ + ov.l_) & 1;
+        const int tz_idx = (ou.mmt_ + ov.mmt_ + 2) / 2;
+
+        PairSpan& sp = pair_span_[static_cast<size_t>(u - 1) * n_orbs_ + (v - 1)];
+        sp.off = cursor;
+        sp.jmin = static_cast<uint8_t>(jmin);
+        sp.jmax = static_cast<uint8_t>(jmax);
+
+        for (int J = jmin; J <= jmax; ++J)
+        {
+          if (u == v && (J & 1)) continue; // Pauli exclusion
+          const size_t ch = channel_index(J, par, tz_idx);
+          pair_J_idx_[cursor + static_cast<uint32_t>(J - jmin)] =
+              channel_npairs_[ch]++;
+        }
+        cursor += static_cast<uint32_t>(jmax - jmin + 1);
+      }
+    }
+  }
+
+  void TwBME_scalar::store_me(uint16_t a, uint16_t b, uint16_t c, uint16_t d,
+                              qn_t J, double val)
+  {
+    if ((a == b || c == d) && (J & 1)) return;
+    assert(a >= 1 && a <= n_orbs_ && b >= 1 && b <= n_orbs_ &&
+           c >= 1 && c <= n_orbs_ && d >= 1 && d <= n_orbs_);
+    assert(J >= 0 && J <= max_J_);
+
+    const auto& oa = orbit_map.getOrbit(a);
+    const auto& ob = orbit_map.getOrbit(b);
+    const auto& oc = orbit_map.getOrbit(c);
+    const auto& od = orbit_map.getOrbit(d);
+
+    double phase = 1.0;
+    uint16_t u = a, v = b;
+    const bool swap_ab = (oa.mmt_ == ob.mmt_) ? (a < b) : (oa.mmt_ > ob.mmt_);
+    if (swap_ab)
+    {
+      u = b;
+      v = a;
+      if ((((oa.jj_ + ob.jj_) / 2 - J) & 1) == 0) phase = -phase;
+    }
+
+    uint16_t x = c, y = d;
+    const bool swap_cd = (oc.mmt_ == od.mmt_) ? (c < d) : (oc.mmt_ > od.mmt_);
+    if (swap_cd)
+    {
+      x = d;
+      y = c;
+      if ((((oc.jj_ + od.jj_) / 2 - J) & 1) == 0) phase = -phase;
+    }
+
+    const PairSpan& sp_ab =
+        pair_span_[static_cast<size_t>(u - 1) * n_orbs_ + (v - 1)];
+    const PairSpan& sp_cd =
+        pair_span_[static_cast<size_t>(x - 1) * n_orbs_ + (y - 1)];
+    assert(sp_ab.off != kInvalidPair && sp_cd.off != kInvalidPair);
+    assert(J >= sp_ab.jmin && J <= sp_ab.jmax &&
+           J >= sp_cd.jmin && J <= sp_cd.jmax);
+
+    const uint32_t bra = pair_J_idx_[sp_ab.off + static_cast<uint32_t>(J - sp_ab.jmin)];
+    const uint32_t ket = pair_J_idx_[sp_cd.off + static_cast<uint32_t>(J - sp_cd.jmin)];
+    assert(bra != kInvalidPair && ket != kInvalidPair);
+
+    const size_t ch_idx =
+        channel_index(J, (oa.l_ + ob.l_) & 1, (oa.mmt_ + ob.mmt_ + 2) / 2);
+    auto& ch = channels_[ch_idx];
+    if (ch.empty())
+    {
+      const size_t np = channel_npairs_[ch_idx];
+      ch.assign(np * (np + 1) / 2, 0.0);
+    }
+
+    const size_t r = (bra >= ket) ? bra : ket;
+    const size_t k = (bra >= ket) ? ket : bra;
+    ch[r * (r + 1) / 2 + k] = phase * val;
+    ++num_mes_;
+  }
 
   TwBME_scalar::TwBME_scalar(const std::string& name, 
     int hw, int Nmax, int valenceShell, int maxShell)
@@ -411,10 +584,12 @@ namespace HO
     const std::streamoff off_J = off_d + stride_i;
     const std::streamoff off_v = off_J + stride_i;
 
-    constexpr std::size_t kChunk = 4'000'000; // ~112 MB temporary buffers
+    constexpr std::size_t kChunk = 262'144; // ~7.3 MB temporary buffers
     const std::size_t buf_n = std::min(n_total, kChunk);
     std::vector<int> ia(buf_n), ib(buf_n), ic(buf_n), id(buf_n), J(buf_n);
     std::vector<double> v(buf_n);
+
+    init_channels();
 
     auto read_slice = [&](std::streamoff base_off, std::size_t start,
                           std::size_t count, auto& vec) {
@@ -485,11 +660,9 @@ namespace HO
           double_cnt++;
 #endif
 
-        me_map[{pack_abcd(static_cast<uint16_t>(ia[i]),
-                          static_cast<uint16_t>(ib[i]),
-                          static_cast<uint16_t>(ic[i]),
-                          static_cast<uint16_t>(id[i])),
-                static_cast<qn_t>(J[i])}] = v[i];
+        store_me(static_cast<uint16_t>(ia[i]), static_cast<uint16_t>(ib[i]),
+                 static_cast<uint16_t>(ic[i]), static_cast<uint16_t>(id[i]),
+                 static_cast<qn_t>(J[i]), v[i]);
       }
     }
 
@@ -590,11 +763,13 @@ namespace HO
     const std::streamoff off_J = off_d + stride_i;
     const std::streamoff off_v = off_J + stride_i;
 
-    constexpr std::size_t kChunk = 4'000'000;
+    constexpr std::size_t kChunk = 262'144; // ~7.3 MB temporary buffers
     const std::size_t buf_n = std::min(n_total, kChunk);
     std::vector<fortran_int> ia(buf_n), ib(buf_n), ic(buf_n), id(buf_n),
         J(buf_n);
     std::vector<fortran_real8> v(buf_n);
+
+    init_channels();
 
     auto read_slice = [&](std::streamoff base_off, std::size_t start,
                           std::size_t count, auto& vec) {
@@ -665,11 +840,11 @@ namespace HO
           double_cnt++;
 #endif
 
-        me_map[{pack_abcd(static_cast<uint16_t>(ia[i] + 1),
-                          static_cast<uint16_t>(ib[i] + 1),
-                          static_cast<uint16_t>(ic[i] + 1),
-                          static_cast<uint16_t>(id[i] + 1)),
-                static_cast<qn_t>(J[i])}] = v[i];
+        store_me(static_cast<uint16_t>(ia[i] + 1),
+                 static_cast<uint16_t>(ib[i] + 1),
+                 static_cast<uint16_t>(ic[i] + 1),
+                 static_cast<uint16_t>(id[i] + 1),
+                 static_cast<qn_t>(J[i]), v[i]);
       }
     }
 
@@ -762,6 +937,8 @@ namespace HO
         double_cnt = 0;
 #endif
 
+    init_channels();
+
     while (infile >> a >> b >> c >> d >> J >> v)
     {
       const auto &oa = orbit_map.getOrbit(a);
@@ -801,9 +978,9 @@ namespace HO
         double_cnt++;
 #endif
 
-      me_map[{pack_abcd(static_cast<uint16_t>(a), static_cast<uint16_t>(b),
-                        static_cast<uint16_t>(c), static_cast<uint16_t>(d)),
-              static_cast<qn_t>(J)}] = v;
+      store_me(static_cast<uint16_t>(a), static_cast<uint16_t>(b),
+               static_cast<uint16_t>(c), static_cast<uint16_t>(d),
+               static_cast<qn_t>(J), v);
     }
 
 #ifdef CHECKING_2B_CHANNELS
@@ -830,24 +1007,63 @@ namespace HO
   }
 
 #ifdef UNCOUPLE_ME_CACHE
+  namespace
+  {
+    std::atomic<uint64_t> g_twbme_cache_epoch{1};
+
+    TwBME_mscheme_cache_t& raw_twbme_cache()
+    {
+      thread_local TwBME_mscheme_cache_t cache;
+      return cache;
+    }
+
+    uint64_t& raw_twbme_epoch()
+    {
+      thread_local uint64_t epoch = 0;
+      return epoch;
+    }
+  } // namespace
+
   // One private hash map per thread -- a "singleton on each thread" via
-  // thread_local. Each thread touches only its own map, so getME's lookup is
-  // lock-free AND resolving the cache costs just a thread_local access: no
-  // omp_get_thread_num(), no shared-vector index. The map is created lazily on a
-  // thread's first getME and freed when that thread exits.
+  // thread_local. Checks an atomic epoch so clear_twbme_cache() / sam::clear()
+  // forces every worker thread to release its bucket allocation on next touch,
+  // while finalize_twbme_cache_thread() frees worker buckets immediately at the
+  // end of each OpenMP parallel region.
   TwBME_mscheme_cache_t& twbme_mscheme_cache()
   {
-    thread_local TwBME_mscheme_cache_t cache;
+    auto& cache = raw_twbme_cache();
+    auto& my_epoch = raw_twbme_epoch();
+    const uint64_t cur = g_twbme_cache_epoch.load(std::memory_order_relaxed);
+    if (my_epoch != cur)
+    {
+      TwBME_mscheme_cache_t().swap(cache);
+      my_epoch = cur;
+    }
     return cache;
   }
 
-  // Per-thread caches are now self-managed (lazy create, freed at thread exit),
-  // so these are no-ops -- kept so sam::initialize / sam::finalize need not
-  // change. NOTE: memory is released at thread exit (program end for the OpenMP
-  // worker pool) rather than at finalize; ask if you need an explicit mid-run
-  // release for very large model spaces.
   void initialize_twbme_cache() { }
-  void finalize_twbme_cache() { }
+
+  void finalize_twbme_cache_thread()
+  {
+    auto& cache = raw_twbme_cache();
+    if (!cache.empty() || cache.bucket_count() > 0)
+      TwBME_mscheme_cache_t().swap(cache);
+    raw_twbme_epoch() = g_twbme_cache_epoch.load(std::memory_order_relaxed);
+  }
+
+  void clear_twbme_cache()
+  {
+    const uint64_t next =
+        g_twbme_cache_epoch.fetch_add(1, std::memory_order_relaxed) + 1;
+    TwBME_mscheme_cache_t().swap(raw_twbme_cache());
+    raw_twbme_epoch() = next;
+  }
+
+  void finalize_twbme_cache()
+  {
+    clear_twbme_cache();
+  }
 
   // Release this thread's m-scheme cache when it outgrows `max_entries`. swap()
   // with a fresh empty map frees the buckets outright (clear() would keep the
@@ -925,72 +1141,80 @@ namespace HO
 
   void TwBME_scalar::clear()
   {
-    std::unordered_map<key_type, double, boost::hash<key_type>>().swap(me_map);
+    std::vector<std::vector<double>>().swap(channels_);
+    std::vector<uint32_t>().swap(channel_npairs_);
+    std::vector<PairSpan>().swap(pair_span_);
+    std::vector<uint32_t>().swap(pair_J_idx_);
+    n_orbs_ = 0;
+    max_J_ = 0;
+    num_mes_ = 0;
   }
 
-  // Get ME from channels
+  // Get ME from channels (O(1) lookup in packed (J, parity, Tz) triangle)
   double TwBME_scalar::getME(uint16_t a, uint16_t b, uint16_t c, uint16_t d,
                              qn_t J) const
   {
-    if (a == b && J % 2 == 1) return 0.0;
-    if (c == d && J % 2 == 1) return 0.0;
+    if (a == b && (J & 1)) return 0.0;
+    if (c == d && (J & 1)) return 0.0;
 
-    const auto& oa = orbit_map.getOrbit(static_cast<int>(a)); 
+    if (a == 0 || b == 0 || c == 0 || d == 0 ||
+        a > n_orbs_ || b > n_orbs_ || c > n_orbs_ || d > n_orbs_ ||
+        J < 0 || J > max_J_)
+      throw std::out_of_range("Cannot find in me_map");
+
+    const auto& oa = orbit_map.getOrbit(static_cast<int>(a));
     const auto& ob = orbit_map.getOrbit(static_cast<int>(b));
-    const auto& oc = orbit_map.getOrbit(static_cast<int>(c)); 
+    const auto& oc = orbit_map.getOrbit(static_cast<int>(c));
     const auto& od = orbit_map.getOrbit(static_cast<int>(d));
 
-    // qn_t ea = oa.shell(), eb = ob.shell(), ec = oc.shell(), ed = od.shell();
-/*
-    std::cout << "a=" << a << ": " << oa << std::endl;
-    std::cout << "b=" << b << ": " << ob << std::endl;
-    std::cout << "c=" << c << ": " << oc << std::endl;
-    std::cout << "d=" << d << ": " << od << std::endl;
-    std::cout << "J: " << static_cast<int>(J) << std::endl;
-*/
-    //// HERE IS FOR CHECKING IF READING WAS CORRECT ////
-    /*
-    if (ea > maxShell_ || eb > maxShell_ || ec > maxShell_ || ed > maxShell_)
-      throw std::out_of_range("ME beyond maxShell");
+    if (oa.mmt_ + ob.mmt_ != oc.mmt_ + od.mmt_)
+      throw std::out_of_range("Cannot find in me_map");
+    if (((oa.l_ + ob.l_ + oc.l_ + od.l_) & 1) != 0)
+      throw std::out_of_range("Cannot find in me_map");
 
-    qn_t ab_Nhw = 0;
-    if (ea > valenceShell_) ab_Nhw += (ea - valenceShell_);
-    if (eb > valenceShell_) ab_Nhw += (eb - valenceShell_);
-    if (ab_Nhw > Nmax_)
-      throw std::out_of_range("bra channel beyond Nmax");
+    double phase = 1.0;
+    uint16_t u = a, v = b;
+    const bool swap_ab = (oa.mmt_ == ob.mmt_) ? (a < b) : (oa.mmt_ > ob.mmt_);
+    if (swap_ab)
+    {
+      u = b;
+      v = a;
+      if ((((oa.jj_ + ob.jj_) / 2 - J) & 1) == 0) phase = -phase;
+    }
 
-    qn_t cd_Nhw = 0;
-    if (ec > valenceShell_) cd_Nhw += (ec - valenceShell_);
-    if (ed > valenceShell_) cd_Nhw += (ed - valenceShell_);
-    if (cd_Nhw > Nmax_)
-      throw std::out_of_range("ket channel beyond Nmax");
-    */
-    //////////////////////////////////////////////////////
+    uint16_t x = c, y = d;
+    const bool swap_cd = (oc.mmt_ == od.mmt_) ? (c < d) : (oc.mmt_ > od.mmt_);
+    if (swap_cd)
+    {
+      x = d;
+      y = c;
+      if ((((oc.jj_ + od.jj_) / 2 - J) & 1) == 0) phase = -phase;
+    }
 
-    auto it = me_map.find({pack_abcd(a, b, c, d), J});
-    if (it != me_map.end()) return it->second;
-    it = me_map.find({pack_abcd(c, d, a, b), J});
-    if (it != me_map.end()) return it->second; // if antiHermitian, *= -1
+    const PairSpan& sp_ab =
+        pair_span_[static_cast<size_t>(u - 1) * n_orbs_ + (v - 1)];
+    const PairSpan& sp_cd =
+        pair_span_[static_cast<size_t>(x - 1) * n_orbs_ + (y - 1)];
+    if (sp_ab.off == kInvalidPair || sp_cd.off == kInvalidPair ||
+        J < sp_ab.jmin || J > sp_ab.jmax ||
+        J < sp_cd.jmin || J > sp_cd.jmax)
+      throw std::out_of_range("Cannot find in me_map");
 
-    double phase_ab = (((oa.jj_ + ob.jj_) / 2 - J) % 2 == 0) ? -1.0 : 1.0;
-    it = me_map.find({pack_abcd(b, a, c, d), J});
-    if (it != me_map.end()) return phase_ab * (it->second);
-    it = me_map.find({pack_abcd(c, d, b, a), J});
-    if (it != me_map.end()) return phase_ab * (it->second);
+    const uint32_t bra =
+        pair_J_idx_[sp_ab.off + static_cast<uint32_t>(J - sp_ab.jmin)];
+    const uint32_t ket =
+        pair_J_idx_[sp_cd.off + static_cast<uint32_t>(J - sp_cd.jmin)];
+    if (bra == kInvalidPair || ket == kInvalidPair)
+      throw std::out_of_range("Cannot find in me_map");
 
-    double phase_cd = (((oc.jj_ + od.jj_) / 2 - J) % 2 == 0) ? -1.0 : 1.0;
-    it = me_map.find({pack_abcd(a, b, d, c), J});
-    if (it != me_map.end()) return phase_cd * (it->second);
-    it = me_map.find({pack_abcd(d, c, a, b), J});
-    if (it != me_map.end()) return phase_cd * (it->second);
+    const size_t ch_idx =
+        channel_index(J, (oa.l_ + ob.l_) & 1, (oa.mmt_ + ob.mmt_ + 2) / 2);
+    const auto& ch = channels_[ch_idx];
+    if (ch.empty()) throw std::out_of_range("Cannot find in me_map");
 
-    it = me_map.find({pack_abcd(b, a, d, c), J});
-    if (it != me_map.end()) return phase_ab * phase_cd * (it->second);
-    it = me_map.find({pack_abcd(d, c, b, a), J});
-    if (it != me_map.end()) return phase_ab * phase_cd * (it->second);
-
-    // return 0.0;
-    throw std::out_of_range("Cannot find in me_map");
+    const size_t r = (bra >= ket) ? bra : ket;
+    const size_t k = (bra >= ket) ? ket : bra;
+    return phase * ch[r * (r + 1) / 2 + k];
   }
 
   // Get ME from quantum numbers
@@ -1504,17 +1728,17 @@ namespace HO
                                          uint16_t c, uint16_t d)
                 {
                   if (std::fabs(v) < tol) return;
-/*
-                  // Isospin change of THIS combo (mmt = +1 n, -1 p):
-                  // 2*dTz = (mmt_a + mmt_b) - (mmt_c + mmt_d). Should match the
-                  // operator's OpZ for every nonzero entry.
-                  const int MMT = orbit_map.getOrbit(a).mmt_
-                                + orbit_map.getOrbit(b).mmt_
-                                - orbit_map.getOrbit(c).mmt_
-                                - orbit_map.getOrbit(d).mmt_;
-                  std::cout << "MMT = " << MMT << "\tME = " << v << "\n";
-*/
-                  me_map[{pack_abcd(a, b, c, d), pack_JJ(JJab, JJcd)}] = v;
+                  if (a < b)
+                  {
+                    if ((((o1.jj_ + o2.jj_) / 2 - Jab) & 1) == 0) v = -v;
+                    std::swap(a, b);
+                  }
+                  if (c < d)
+                  {
+                    if ((((o3.jj_ + o4.jj_) / 2 - Jcd) & 1) == 0) v = -v;
+                    std::swap(c, d);
+                  }
+                  me_map[pack_key2(a, b, c, d, JJab, JJcd)] = v;
                 };
 
                 put(me[0], ap, bp, cp, dp); // pppp
@@ -1557,22 +1781,22 @@ namespace HO
     const auto& oc = orbit_map.getOrbit(static_cast<int>(c));
     const auto& od = orbit_map.getOrbit(static_cast<int>(d));
 
-    // NuHamil stores both bra<->ket orderings, so only the in-pair (a<->b,
-    // c<->d) exchanges are needed to reach the stored entry.
-    const uint16_t jjkey = pack_JJ(Jab, Jcd);
-    auto it = me_map.find({pack_abcd(a, b, c, d), jjkey});
-    if (it != me_map.end()) return it->second;
+    // Canonicalize in-pair orderings (a >= b, c >= d) so a single flat-map
+    // lookup suffices (NuHamil stores both bra<->ket orderings).
+    double phase = 1.0;
+    if (a < b)
+    {
+      if ((((oa.jj_ + ob.jj_) / 2 - Jab) & 1) == 0) phase = -phase;
+      std::swap(a, b);
+    }
+    if (c < d)
+    {
+      if ((((oc.jj_ + od.jj_) / 2 - Jcd) & 1) == 0) phase = -phase;
+      std::swap(c, d);
+    }
 
-    double phase_ab = (((oa.jj_ + ob.jj_) / 2 - Jab) % 2 == 0) ? -1.0 : 1.0;
-    it = me_map.find({pack_abcd(b, a, c, d), jjkey});
-    if (it != me_map.end()) return phase_ab * it->second;
-
-    double phase_cd = (((oc.jj_ + od.jj_) / 2 - Jcd) % 2 == 0) ? -1.0 : 1.0;
-    it = me_map.find({pack_abcd(a, b, d, c), jjkey});
-    if (it != me_map.end()) return phase_cd * it->second;
-
-    it = me_map.find({pack_abcd(b, a, d, c), jjkey});
-    if (it != me_map.end()) return phase_ab * phase_cd * it->second;
+    auto it = me_map.find(pack_key2(a, b, c, d, Jab, Jcd));
+    if (it != me_map.end()) return phase * it->second;
 
     return 0.0; // sparse tensor operator: unstored channels are zero
   }

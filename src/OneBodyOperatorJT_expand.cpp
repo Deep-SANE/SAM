@@ -18,6 +18,7 @@
 #include <HOutilities.h>
 #include <OneBodyOperatorJT.h>
 #include <ExpansionFiles.h>
+#include <sam.h>
 
 namespace JT
 {
@@ -61,21 +62,16 @@ namespace JT
             else // na > nb
               U9j = racah9.get({llb, 1, jjb, lla, 1, jja, LL0, SS0, JJ()});
 
-            std::vector<double> Coeffs3, Coeffs4;
-            if (na <= nb)
-            {
-              Coeffs3 = wigU3SO3db.get(
-                na, 0, lla / 2, 0, nb, llb / 2, lam0, mu0, LL0 / 2);
-              Coeffs4 = wigU4SU2SU2db.get(
-                1, 0, 0, 1, 1, 0, 0, 1, 1, 1, P10, P20, P30, SS0, TT());
-            }
-            else // na > nb
-            {
-              Coeffs3 = wigU3SO3db.get(
-                0, nb, llb / 2, na, 0, lla / 2, lam0, mu0, LL0 / 2);
-              Coeffs4 = wigU4SU2SU2db.get(
-                0, 0, 1, 1, 1, 1, 0, 0, 1, 1, P10, P20, P30, SS0, TT());
-            }
+            const auto Coeffs3 = (na <= nb)
+              ? wigU3SO3db.get(
+                  na, 0, lla / 2, 0, nb, llb / 2, lam0, mu0, LL0 / 2)
+              : wigU3SO3db.get(
+                  0, nb, llb / 2, na, 0, lla / 2, lam0, mu0, LL0 / 2);
+            const auto Coeffs4 = (na <= nb)
+              ? wigU4SU2SU2db.get(
+                  1, 0, 0, 1, 1, 0, 0, 1, 1, 1, P10, P20, P30, SS0, TT())
+              : wigU4SU2SU2db.get(
+                  0, 0, 1, 1, 1, 1, 0, 0, 1, 1, P10, P20, P30, SS0, TT());
 
             // loop over projections
             for (int mmja = jja; mmja >= -jja; mmja -= 2)
@@ -183,12 +179,11 @@ namespace JT
             else // na > nb
               U9j = racah9.get({llb, 1, jjb, lla, 1, jja, LL0, SS0, JJ()});
 
-            std::vector<double> Coeffs3, Coeffs4;
             if (na <= nb)
             {
-              Coeffs3 = wigU3SO3db.get(
+              const auto Coeffs3 = wigU3SO3db.get(
                 na, 0, lla / 2, 0, nb, llb / 2, lam0, mu0, LL0 / 2);
-              Coeffs4 = wigU4SU2SU2db.get(
+              const auto Coeffs4 = wigU4SU2SU2db.get(
                 1, 0, 0, 1, 1, 0, 0, 1, 1, 1, P10, P20, P30, SS0, TT());
 
 #ifdef ADD_SU3LIB_PHASE_U3SO3
@@ -208,9 +203,9 @@ namespace JT
             }
             else // na > nb
             {
-              Coeffs3 = wigU3SO3db.get(
+              const auto Coeffs3 = wigU3SO3db.get(
                 0, nb, llb / 2, na, 0, lla / 2, lam0, mu0, LL0 / 2);
-              Coeffs4 = wigU4SU2SU2db.get(
+              const auto Coeffs4 = wigU4SU2SU2db.get(
                 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, P10, P20, P30, SS0, TT());
 
 #ifdef ADD_SU3LIB_PHASE_U3SO3
@@ -350,6 +345,7 @@ namespace JT
       }
     }
 
+    if (!on_the_fly && OBME) OBME->clear();
     return tensors;
   }
 
@@ -623,11 +619,12 @@ namespace JT
         for (const auto& s : strengths) sum += std::fabs(s);
 
         if (std::fabs(sum) > 1e-8)
-          LLSSTTstrengths.emplace_back(kappa0, LL0, 1, SS0, TT0, strengths);
+          LLSSTTstrengths.emplace_back(kappa0, LL0, 1, SS0, TT0,
+                                       std::move(strengths));
       }
     }
 
-    tensor.setLLSSTTstrengths(LLSSTTstrengths);
+    tensor.setLLSSTTstrengths(std::move(LLSSTTstrengths));
   }
 
   U3xU4::MultiShellTensors_phys 
@@ -712,6 +709,8 @@ namespace JT
       }
     }
 
+    if (!on_the_fly && OBME) OBME->clear();
+    sam::clear();
     return tensors;
   }
 

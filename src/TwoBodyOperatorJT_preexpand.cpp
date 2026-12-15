@@ -199,8 +199,8 @@ namespace JT
   std::tuple<std::array<int, 4>, std::vector<int>, int>
   TwoBodyOperator::sort_shells(const std::array<int, 4>& original) const
   {
-    // index vector
-    std::vector<int> indices = {0, 1, 2, 3};
+    // stack-allocated index array (avoids 2 tiny heap allocs per call)
+    std::array<int, 4> indices = {0, 1, 2, 3};
 
     // sort indices based on absolute value of original
     std::sort(indices.begin(), indices.end(), [&](int i, int j)
@@ -218,7 +218,7 @@ namespace JT
 
     // compute permutation sign using cycle decomposition
     int sign = 1;
-    std::vector<bool> visited(4, false);
+    std::array<bool, 4> visited = {false, false, false, false};
     for (int i = 0; i < 4; i++)
     {
       if (visited[i])
@@ -234,7 +234,7 @@ namespace JT
         sign *= -1;
     }
 
-    return {sorted, inverse_indices, sign};
+    return {sorted, std::move(inverse_indices), sign};
   }
 
   // Restores the original ordering using inverse permutation
@@ -355,7 +355,7 @@ namespace JT
     }
 
     bool ignore = (norm < 1e-10);
-    if (ignore == false) tensor.setCoeffs(coeffs);
+    if (ignore == false) tensor.setCoeffs(std::move(coeffs));
 
     return ignore;
   }
@@ -464,11 +464,12 @@ namespace JT
         }
 
         if (std::fabs(norm) > 1e-8)
-          LLSSTTstrengths.emplace_back(kappa0, LL0, zeta0, SS0, TT0, strengths);
+          LLSSTTstrengths.emplace_back(kappa0, LL0, zeta0, SS0, TT0,
+                                       std::move(strengths));
       }
     }
 
-    tensor.setLLSSTTstrengths(LLSSTTstrengths);
+    tensor.setLLSSTTstrengths(std::move(LLSSTTstrengths));
   }
 
   // Selection rules

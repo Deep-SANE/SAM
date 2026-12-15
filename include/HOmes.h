@@ -47,12 +47,15 @@ namespace HO
     void read();
     void read_from_file_nuhamil(const std::string& filename);
 
+    // Release stored tables to free memory
+    void clear();
+
     // Print out name
     void is() const;
     friend std::ostream& operator<<(std::ostream& s, const OBME_scalar& x);
 
     // Total number of matrix elements
-    size_t num_mes() const { return me_map.size();; }
+    size_t num_mes() const { return me_map.size(); }
 
     // Get ME from quantum numbers
     double getME(
@@ -109,10 +112,12 @@ namespace HO
   // This thread's cache (indexed by omp_get_thread_num()).
   TwBME_mscheme_cache_t& twbme_mscheme_cache();
 
-  // Lifecycle, driven from sam::initialize / sam::finalize: initialize sizes
-  // one map per thread; finalize frees them.
+  // Lifecycle, driven from sam::initialize / sam::finalize / sam::clear:
+  // swap-frees thread-local m-scheme cache buckets so memory is returned.
   void initialize_twbme_cache();
   void finalize_twbme_cache();
+  void finalize_twbme_cache_thread();
+  void clear_twbme_cache();
 
   // Hard memory cap for very large model spaces (e.g. SuperMike Nmax>=10): if
   // this thread's m-scheme cache has grown past `max_entries`, release it
@@ -149,21 +154,31 @@ namespace HO
   class TwBME_scalar
   {
   private:
-    // key: the four orbital indices (a,b,c,d) packed into one uint64, plus the
-    // coupling J.
-    using key_type = std::pair<uint64_t, qn_t>;
+    static constexpr uint32_t kInvalidPair = 0xFFFFFFFFu;
 
-    // Pack the four orbital indices into a single 64-bit value (16 bits each).
-    static uint64_t pack_abcd(uint16_t a, uint16_t b, uint16_t c, uint16_t d)
+    struct PairSpan
     {
-      return (uint64_t(a) << 48) | (uint64_t(b) << 32) |
-             (uint64_t(c) << 16) | uint64_t(d);
-    }
+      uint32_t off = kInvalidPair;
+      uint8_t jmin = 0;
+      uint8_t jmax = 0;
+    };
 
-    std::unordered_map<key_type, double, boost::hash<key_type>> me_map;
+    // Dense packed lower-triangular storage per (J, parity, Tz) channel:
+    //   ch_idx = (J * 2 + parity) * 3 + tz_idx,  tz_idx = (mmta + mmtb + 2) / 2.
+    // Canonical pairs (u, v) passing the (maxShell_, valenceShell_, Nmax_) cut
+    // (pn: proton first; pp/nn: u >= v) map to dense indices 0..n_pairs-1, and
+    // symmetric entry (bra >= ket) sits at channels_[ch_idx][bra*(bra+1)/2+ket].
+    std::vector<std::vector<double>> channels_;
+    std::vector<uint32_t> channel_npairs_;
+    std::vector<PairSpan> pair_span_;
+    std::vector<uint32_t> pair_J_idx_;
+    uint16_t n_orbs_ = 0;
+    qn_t max_J_ = 0;
+    size_t num_mes_ = 0;
+
     OrbitsMap orbit_map;
 
-    const std::unordered_set<std::string> known_potentials = {
+    inline static const std::unordered_set<std::string> known_potentials = {
       "N2LO_EMN500_bare", "N3LO_EMN500_bare", "N4LO_EMN500_bare",
       "N3LO_EM500_bare",  "N2LO_opt_bare",    "N2LO_sat_bare", 
       "N2LO_EMN500_srg1.0", "N3LO_EMN500_srg1.0", "N4LO_EMN500_srg1.0",
@@ -173,6 +188,15 @@ namespace HO
       "N2LO_EMN500_srg4.0", "N3LO_EMN500_srg4.0", "N4LO_EMN500_srg4.0",
       "N3LO_EM500_srg4.0",  "N2LO_opt_srg4.0",    "N2LO_sat_srg4.0"
     };
+
+    static size_t channel_index(int J, int par, int tz_idx)
+    {
+      return static_cast<size_t>((J * 2 + par) * 3 + tz_idx);
+    }
+
+    void init_channels();
+    void store_me(uint16_t a, uint16_t b, uint16_t c, uint16_t d, qn_t J,
+                  double val);
 
     std::string name_;
     bool custom_name;
@@ -206,7 +230,11 @@ namespace HO
     friend std::ostream& operator<<(std::ostream& s, const TwBME_scalar& x);
 
     // Total number of matrix elements
-    size_t num_mes() const { return me_map.size();; }
+    size_t num_mes() const { return num_mes_; }
+
+    // Underlying orbit map (allows callers such as J-scheme providers to avoid
+    // rebuilding a duplicate OrbitsMap)
+    const OrbitsMap& orbits() const { return orbit_map; }
 
     // Get ME from channels
     double getME(uint16_t a, uint16_t b, uint16_t c, uint16_t d,
@@ -260,28 +288,27 @@ namespace HO
   class TwBME_general
   {
   private:
-    // two-body key: the four pn orbit indices (a,b,c,d) packed into one uint64
-    // (16 bits each) + the bra/ket couplings (Jab,Jcd) packed into one uint16
-    // (8 bits each). Hashing two scalars beats hashing a 6-tuple.
-    using key2_t = std::pair<uint64_t, uint16_t>;
-    std::unordered_map<key2_t, double, boost::hash<key2_t>> me_map;
+    // two-body key: (a, b, c, d, Jab, Jcd) packed into a single uint64_t:
+    // 12 bits per orbit index (up to 4095 orbits, emax <= 62), 8 bits each for
+    // Jab and Jcd (J <= 255). Canonicalized to a >= b and c >= d on insert so
+    // getME needs a single flat-map probe instead of 4 node-map lookups.
+    using key2_t = uint64_t;
+    boost::unordered_flat_map<key2_t, double> me_map;
 
     // one-body key: the two pn orbit indices (a,b) packed into one uint32
     // (16 bits each). Populated only if !NN_only_.
     using key1_t = uint32_t;
-    std::unordered_map<key1_t, double> obme_map;
+    boost::unordered_flat_map<key1_t, double> obme_map;
 
-    // Key packers. Orbit indices fit uint16; Jab,Jcd = 2J <= 2*emax+1 <= 89
-    // fit a byte each, all disjoint.
-    static uint64_t pack_abcd(uint16_t a, uint16_t b, uint16_t c, uint16_t d)
+    static key2_t pack_key2(uint16_t a, uint16_t b, uint16_t c, uint16_t d,
+                            qn_t Jab, qn_t Jcd)
     {
-      return (uint64_t(a) << 48) | (uint64_t(b) << 32)
-           | (uint64_t(c) << 16) |  uint64_t(d);
-    }
-    static uint16_t pack_JJ(qn_t Jab, qn_t Jcd)
-    {
-      return static_cast<uint16_t>((uint16_t(uint8_t(Jab)) << 8)
-                                   | uint16_t(uint8_t(Jcd)));
+      return (uint64_t(a & 0xFFFu) << 52)
+           | (uint64_t(b & 0xFFFu) << 40)
+           | (uint64_t(c & 0xFFFu) << 28)
+           | (uint64_t(d & 0xFFFu) << 16)
+           | (uint64_t(uint8_t(Jab)) << 8)
+           |  uint64_t(uint8_t(Jcd));
     }
     static uint32_t pack_ab(uint16_t a, uint16_t b)
     {
@@ -294,7 +321,7 @@ namespace HO
 
     OrbitsMap orbit_map;
 
-    const std::unordered_set<std::string> known_ops = {
+    inline static const std::unordered_set<std::string> known_ops = {
       "GamowTellerMinus_2B_N3LO_EM500_bare"
     };
 
@@ -342,6 +369,9 @@ namespace HO
     // Total number of stored matrix elements
     size_t num_mes() const { return me_map.size(); }
     size_t num_obmes() const { return obme_map.size(); }
+
+    // Underlying orbit map
+    const OrbitsMap& orbits() const { return orbit_map; }
 
     // Get coupled ME from channels (bra J = Jab, ket J = Jcd)
     double getME(uint16_t a, uint16_t b, uint16_t c, uint16_t d,

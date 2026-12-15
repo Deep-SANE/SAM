@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <filesystem>
@@ -275,19 +276,71 @@ namespace JT
     size_t n_tensors;
     utils::readBinary(s, n_tensors);
 
+    const bool full_read =
+        (valenceShell_ == 0 && Nmax_ >= maxShell && maxShell_ >= maxShell);
+
     U3xU4::MultiShellTensors_phys tensors;
-    tensors.reserve(n_tensors);
+    if (full_read) tensors.reserve(n_tensors);
+
+    auto skip_remainder = [&](std::istream& in)
+    {
+      size_t n_Omegas = 0;
+      utils::readBinary(in, n_Omegas);
+      // OmegaElement = U3xU4::irrep (7B) + rhomax (1B) + etamax (1B) = 9B;
+      // followed by MMT_, JJ_, MMJ_ (3B).
+      in.ignore(static_cast<std::streamsize>(n_Omegas * 9 + 3));
+
+      size_t cnt = 0;
+      utils::readBinary(in, cnt);
+      for (size_t b = 0; b < cnt; ++b)
+      {
+        in.ignore(5); // kappamax, LL, zetamax, SS, TT
+        size_t cnt_strength = 0;
+        utils::readBinary(in, cnt_strength);
+        in.ignore(static_cast<std::streamsize>(cnt_strength * sizeof(double)));
+      }
+    };
 
     for (size_t i = 0; i < n_tensors; ++i)
-    { 
+    {
+      if (!full_read)
+      {
+        const std::streampos tensor_start = s.tellg();
+        size_t n_Gammas = 0;
+        utils::readBinary(s, n_Gammas);
+
+        bool reject = false;
+        int shift_quanta = 0;
+        for (size_t g = 0; g < n_Gammas; ++g)
+        {
+          s.ignore(7); // U3xU4::irrep (3B + 4B)
+          uint8_t shell = 0, ads = 0, ats = 0;
+          utils::readBinary(s, shell);
+          s.ignore(2); // rho0max, eta0max
+          utils::readBinary(s, ads);
+          utils::readBinary(s, ats);
+          const std::streamsize om_bytes = static_cast<std::streamsize>(
+              (std::max(0, static_cast<int>(ads) - 1) +
+               std::max(0, static_cast<int>(ats) - 1)) * 7);
+          if (om_bytes > 0) s.ignore(om_bytes);
+
+          const int sh = static_cast<int>(shell);
+          if (sh > static_cast<int>(maxShell_) ||
+              (sh - static_cast<int>(valenceShell_)) > static_cast<int>(Nmax_))
+            reject = true;
+          shift_quanta += sh * (static_cast<int>(ads) - static_cast<int>(ats));
+        }
+
+        if (reject || std::abs(shift_quanta) > static_cast<int>(Nmax_))
+        {
+          skip_remainder(s);
+          continue;
+        }
+        s.seekg(tensor_start);
+      }
+
       U3xU4::MultiShellTensor_phys tensor(HO_labels_);
       tensor.readBinary(s);
-
-      // tensor cannot reside beyond maxShell
-      if (tensor.Gammas().back().shell() - valenceShell_ > Nmax_) continue;
-
-      // tensor cannot shift more quanta than Nmax
-      if (abs(tensor.shift_quanta()) > Nmax_) continue;
 
       if (on_the_fly)
       {
@@ -300,6 +353,7 @@ namespace JT
 
       tensors.push_back(std::move(tensor));
     }
+    if (!full_read) tensors.shrink_to_fit();
 #ifdef USE_MPI
     std::cerr << "Finish reading from binary file on rank " << mpi_rank << std::endl;
 #else

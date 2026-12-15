@@ -15,8 +15,8 @@
 //   SAM_EXPAND_FLUSH_CHUNK=N    flush to the per-rank file after batches of
 //                               at least N candidate tensors and free them
 //                               (default: 2000)
-//   SAM_EXPAND_COEFF_CLEAR=N    clear u3lib coupling-coefficient caches every
-//                               N flush chunks (default: off)
+//   SAM_EXPAND_COEFF_CLEAR=N    clear u3lib & u4lib coupling-coefficient caches
+//                               every N flush chunks/batches (default: 8; 0 = off)
 //   SAM_EXPAND_WRITE_ONLY       do not read the finished expansion back into
 //                               every rank after rank 0 merges (default: off)
 //
@@ -59,7 +59,9 @@
 #include <omp.h>
 #include <sys/resource.h>
 #include <unistd.h>
-#if defined(__GLIBC__)
+#if defined(__APPLE__)
+#include <malloc/malloc.h> // malloc_zone_pressure_relief
+#elif defined(__GLIBC__)
 #include <malloc.h> // malloc_trim: return freed heap pages to OS
 #endif
 
@@ -74,6 +76,7 @@
 #include <TwoBodyOperatorJT.h>
 #include <sam.h>
 #include <u3lib.h> // u3::clear(): wipe coupling-coefficient caches
+#include <u4lib.h> // u4::clear(): wipe SU(4) coupling-coefficient caches
 
 namespace JT
 {
@@ -90,7 +93,9 @@ namespace JT
     // flush boundary (no malloc lock contention).
     inline void trim_heap()
     {
-#if defined(__GLIBC__)
+#if defined(__APPLE__)
+      malloc_zone_pressure_relief(nullptr, 0);
+#elif defined(__GLIBC__)
       malloc_trim(0);
 #endif
     }
@@ -284,13 +289,26 @@ namespace JT
   void TwoBodyOperator::load_tbme_if_needed()
   {
     if (on_the_fly) return;
-    if (TBME_scalar)
+    if (!is_general_)
     {
+      if (!TBME_scalar)
+      {
+        TBME_scalar.emplace(name_, static_cast<int>(hw_),
+                            static_cast<int>(Nmax_),
+                            static_cast<int>(valenceShell_),
+                            static_cast<int>(maxShell_));
+      }
       TBME_scalar->read();
     }
     else
     {
-      assert(TBME_general);
+      if (!TBME_general)
+      {
+        TBME_general.emplace(name_, static_cast<int>(hw_),
+                             static_cast<int>(Nmax_),
+                             static_cast<int>(valenceShell_),
+                             static_cast<int>(maxShell_));
+      }
       TBME_general->read();
       JJ_ = static_cast<HO::qn_t>(TBME_general->JJ());
       TT_ = static_cast<HO::qn_t>(TBME_general->TT());
@@ -302,9 +320,15 @@ namespace JT
   {
     if (on_the_fly) return;
     if (TBME_scalar)
+    {
       TBME_scalar->clear();
+      TBME_scalar.reset();
+    }
     else if (TBME_general)
+    {
       TBME_general->clear();
+      TBME_general.reset();
+    }
   }
 
   std::unique_ptr<jscheme::JSchemeProvider>
@@ -346,6 +370,10 @@ namespace JT
       const std::vector<std::vector<std::vector<int>>>& all_inverse,
       const std::vector<std::vector<int>>& all_phase) const
   {
+    // Build lightweight per-shell-quadruple descriptors ONLY. Candidate
+    // SingleShellTensors / MultiShellTensor_phys are generated lazily per
+    // shell quadruple inside the OpenMP worker loops via
+    // populate_jscheme_task(), avoiding multi-GB peak RSS before contraction.
     std::vector<jscheme::ShellQuadTask> tasks;
     tasks.reserve(all_na_nb_nc_nd.size());
 
@@ -389,26 +417,109 @@ namespace JT
         if (shift_q < 0 || (shift_q == 0 && dd < 0)) continue;
       }
       task.tree = jscheme::describe_tree(groups);
+      tasks.push_back(std::move(task));
+    }
 
-      std::vector<U3xU4::SingleShellTensors> Gammas_lists;
-      Gammas_lists.reserve(groups.size());
-      for (const auto& g : groups)
+    // Sort heaviest shell quadruples first for good OpenMP & MPI load balance.
+    // Use shell-geometry cost (number of orbital l-tuples times shell sum) and
+    // tie-break deterministically on sorted_ns so all MPI ranks build the
+    // exact same task ordering.
+    auto quad_weight = [](const jscheme::ShellQuadTask& x) -> std::size_t {
+      const std::size_t n_l =
+          static_cast<std::size_t>((x.shells[0] / 2) + 1) *
+          static_cast<std::size_t>((x.shells[1] / 2) + 1) *
+          static_cast<std::size_t>((x.shells[2] / 2) + 1) *
+          static_cast<std::size_t>((x.shells[3] / 2) + 1);
+      const std::size_t s_sum =
+          static_cast<std::size_t>(1 + x.shells[0] + x.shells[1] +
+                                   x.shells[2] + x.shells[3]);
+      return n_l * s_sum;
+    };
+
+    std::sort(tasks.begin(), tasks.end(),
+              [&quad_weight](const jscheme::ShellQuadTask& x,
+                             const jscheme::ShellQuadTask& y) {
+                const std::size_t wx = quad_weight(x);
+                const std::size_t wy = quad_weight(y);
+                if (wx != wy) return wx > wy;
+                return x.sorted_ns < y.sorted_ns;
+              });
+
+    return tasks;
+  }
+
+  void TwoBodyOperator::populate_jscheme_task(
+      jscheme::ShellQuadTask& task) const
+  {
+    const auto groups = group_same_shell(task.sorted_ns);
+    const bool is_known_potential = (known_potentials.count(name_) != 0);
+    const bool scalar_nuclear =
+        !on_the_fly && JJ() == 0 && known_general_ops.count(name_) == 0;
+
+    int shift_q = 0;
+    for (const auto& g : groups) shift_q += g[0] * (g[1] - g[2]);
+
+    std::vector<U3xU4::SingleShellTensors> Gammas_lists;
+    Gammas_lists.reserve(groups.size());
+    for (const auto& g : groups)
+    {
+      auto list = U3xU4::GenerateSingleShellTensors(g[0], g[1], g[2]);
+      if (scalar_nuclear && ((g[1] == 2 && g[2] == 0) ||
+                             (g[1] == 0 && g[2] == 2)))
       {
-        Gammas_lists.push_back(
-            U3xU4::GenerateSingleShellTensors(g[0], g[1], g[2]));
+        const bool cre = (g[1] == 2);
+        std::erase_if(list, [cre](const U3xU4::SingleShellTensor& G) {
+          const auto& p = G.u4();
+          int su4_sign = 0;
+          if (p.P1() == 0 && p.P2() == 1 && p.P3() == 0)
+            su4_sign = -1; // 6
+          else if ((p.P1() == 2 && p.P2() == 0 && p.P3() == 0) || // 10
+                   (p.P1() == 0 && p.P2() == 0 && p.P3() == 2))   // 10bar
+            su4_sign = +1;
+          if (su4_sign == 0) return false;
+          const int q = cre ? G.u3().mu() : G.u3().lam();
+          const int spatial_sign = (q % 2 == 0) ? +1 : -1;
+          return (spatial_sign * su4_sign != -1);
+        });
       }
+      if (list.empty()) return;
+      Gammas_lists.push_back(std::move(list));
+    }
 
-      std::vector<U3xU4::CouplingPath> all_results;
-      U3xU4::GenerateMultiShellTensors(
-          Gammas_lists, 0, {}, {}, {}, {}, all_results);
+    const std::size_t n_groups = Gammas_lists.size();
+    U3xU4::SingleShellTensors chosen_gammas;
+    chosen_gammas.reserve(n_groups);
+    U3xU4::OmegaElements chosen_omegas;
+    if (n_groups > 1) chosen_omegas.reserve(n_groups - 1);
 
-      for (const auto& [Gammas, Omegas] : all_results)
+    // Streaming push/pop DFS over the <= 4 shell groups: filters rejected
+    // terminal irreps before constructing MultiShellTensor_phys and never
+    // materializes an intermediate all_results vector.
+    auto dfs = [&](auto&& self, std::size_t depth) -> void {
+      if (depth == n_groups)
       {
-        U3xU4::MultiShellTensor_phys tensor(
-            Gammas, Omegas, MMT_, JJ_, MMJ_, HO_labels_);
-        if (!passes_selection(tensor)) continue;
+        const U3xU4::irrep& last = chosen_omegas.empty()
+                                       ? chosen_gammas.back().u3u4()
+                                       : chosen_omegas.back().u3u4();
+        if (!U3selection(last.u3())) return;
+        if (!U4selection(last.u4())) return;
+        if (is_known_potential &&
+            (last.u3().lam() - last.u3().mu() != shift_q))
+          return;
+        if (scalar_nuclear)
+        {
+          const auto& p = last.u4();
+          if (p.P1() == 0 && p.P2() == 0 && p.P3() == 0 &&
+              (last.u3().lam() % 2 != 0 || last.u3().mu() % 2 != 0))
+            return;
+        }
 
-        const auto irreps = jscheme::extract_tree_irreps(Gammas, Omegas);
+        U3xU4::MultiShellTensor_phys tensor(
+            chosen_gammas, chosen_omegas, MMT_, JJ_, MMJ_, HO_labels_);
+        if (!passes_selection(tensor)) return;
+
+        const auto irreps =
+            jscheme::extract_tree_irreps(chosen_gammas, chosen_omegas);
         // Pieri multiplicity invariant for 2-body tensors: only the root node
         // can have outer multiplicity > 1, so alphamax == rhomax * etamax.
         assert(tensor.alphamax() ==
@@ -416,30 +527,51 @@ namespace JT
 
         task.cand_irreps.push_back(irreps);
         task.candidates.push_back(std::move(tensor));
+        return;
       }
 
-      if (!task.candidates.empty()) tasks.push_back(std::move(task));
-    }
+      const auto& current_list = Gammas_lists[depth];
+      if (depth == 0)
+      {
+        for (const auto& G : current_list)
+        {
+          chosen_gammas.push_back(G);
+          self(self, 1);
+          chosen_gammas.pop_back();
+        }
+      }
+      else
+      {
+        const U3xU4::irrep prev_irrep = chosen_omegas.empty()
+                                            ? chosen_gammas.back().T()
+                                            : chosen_omegas.back().u3u4();
+        const int prev_rhomax = chosen_omegas.empty()
+                                    ? chosen_gammas.back().rho0max()
+                                    : chosen_omegas.back().rhomax();
+        const int prev_etamax = chosen_omegas.empty()
+                                    ? chosen_gammas.back().eta0max()
+                                    : chosen_omegas.back().etamax();
 
-    // Sort heaviest shell quadruples first for good OpenMP & MPI load balance.
-    // Tie-break deterministically on sorted_ns so all MPI ranks build the
-    // exact same task ordering.
-    std::sort(tasks.begin(), tasks.end(),
-              [](const jscheme::ShellQuadTask& x,
-                 const jscheme::ShellQuadTask& y) {
-                const std::size_t wx =
-                    x.candidates.size() *
-                    static_cast<std::size_t>(1 + x.shells[0] + x.shells[1] +
-                                             x.shells[2] + x.shells[3]);
-                const std::size_t wy =
-                    y.candidates.size() *
-                    static_cast<std::size_t>(1 + y.shells[0] + y.shells[1] +
-                                             y.shells[2] + y.shells[3]);
-                if (wx != wy) return wx > wy;
-                return x.sorted_ns < y.sorted_ns;
-              });
+        for (const auto& G : current_list)
+        {
+          auto [new_irreps, rhomaxs, etamaxs] =
+              U3xU4::decomposition(prev_irrep, G.T());
+          chosen_gammas.push_back(G);
+          for (std::size_t i = 0; i < new_irreps.size(); ++i)
+          {
+            chosen_omegas.emplace_back(prev_rhomax * rhomaxs[i],
+                                       new_irreps[i].u3(),
+                                       prev_etamax * etamaxs[i],
+                                       new_irreps[i].u4());
+            self(self, depth + 1);
+            chosen_omegas.pop_back();
+          }
+          chosen_gammas.pop_back();
+        }
+      }
+    };
 
-    return tasks;
+    dfs(dfs, 0);
   }
 
   void TwoBodyOperator::run_jscheme_openmp(
@@ -448,16 +580,24 @@ namespace JT
       double wall_start, double wall_enum,
       U3xU4::MultiShellTensors_phys& out) const
   {
-    std::size_t total_cands = 0;
-    for (const auto& t : tasks) total_cands += t.candidates.size();
-    std::cerr << "Processing " << total_cands << " tensors across "
-              << tasks.size() << " shell quadruples" << std::endl;
+    std::cerr << "Processing " << tasks.size()
+              << " shell quadruples (lazy candidate generation)" << std::endl;
 
     const auto provider = make_jscheme_provider();
     const auto cfg = make_jscheme_config(discovery);
 
+    // Periodic u3/u4 cache clearing between batches (SAM_EXPAND_COEFF_CLEAR=0
+    // disables it; default 8 batches = >= 512 quads avoids extra rebuilds on
+    // small/medium runs while bounding RSS for Nmax=10..14).
+    const std::size_t coeff_clear_n = [] {
+      const char* e = std::getenv("SAM_EXPAND_COEFF_CLEAR");
+      return e ? std::strtoull(e, nullptr, 10) : static_cast<std::size_t>(8);
+    }();
+
     const double t_exp0 = wall_now();
     const int nthreads = omp_get_max_threads();
+    const std::size_t batch_quads =
+        std::max<std::size_t>(static_cast<std::size_t>(nthreads) * 4, 64);
     std::vector<U3xU4::MultiShellTensors_phys> tl_results(nthreads);
     std::vector<jscheme::ProfileStats> tl_stats(nthreads);
 
@@ -466,11 +606,35 @@ namespace JT
       sam::initialize_thread();
       const int tid = omp_get_thread_num();
 
-#pragma omp for schedule(dynamic, 1)
-      for (std::size_t iq = 0; iq < tasks.size(); ++iq)
+      std::size_t batch_no = 0;
+      for (std::size_t base = 0; base < tasks.size(); base += batch_quads)
       {
-        jscheme::process_shell_quad(
-            tasks[iq], *provider, cfg, tl_results[tid], tl_stats[tid]);
+        const std::size_t stop = std::min(base + batch_quads, tasks.size());
+
+#pragma omp for schedule(dynamic, 1)
+        for (std::size_t iq = base; iq < stop; ++iq)
+        {
+          jscheme::ShellQuadTask local_task = tasks[iq];
+          populate_jscheme_task(local_task);
+          if (local_task.candidates.empty()) continue;
+          ++tl_stats[tid].n_shell_quads;
+          tl_stats[tid].n_candidates += local_task.candidates.size();
+          jscheme::process_shell_quad(
+              std::move(local_task), *provider, cfg, tl_results[tid],
+              tl_stats[tid]);
+        } // implicit barrier: all threads idle
+
+        ++batch_no;
+        if (coeff_clear_n && (batch_no % coeff_clear_n == 0) &&
+            stop < tasks.size())
+        {
+#pragma omp single
+          {
+            u3::clear();
+            u4::clear();
+            trim_heap();
+          } // implicit barrier before next batch
+        }
       }
 
       sam::finalize_thread();
@@ -479,8 +643,6 @@ namespace JT
     const double wall_expand = wall_now() - t_exp0;
 
     jscheme::ProfileStats stats;
-    stats.n_shell_quads = tasks.size();
-    stats.n_candidates = total_cands;
     std::size_t n_produced = 0;
     for (int t = 0; t < nthreads; ++t)
     {
@@ -497,6 +659,7 @@ namespace JT
         if (discovery) log_discovery(tensor);
         if (kept) out.push_back(std::move(tensor));
       }
+      U3xU4::MultiShellTensors_phys().swap(tl_results[t]);
     }
 
     if (profile)
@@ -557,14 +720,13 @@ namespace JT
       return false;
     };
 
-    // Build this rank's task index list. Under static partitioning, immediately
-    // release candidate structures for non-owned quadruples to save memory.
-    std::size_t total_cands = 0;
-    std::size_t my_cands = 0;
+    // Build this rank's task index list (tasks are lightweight descriptors;
+    // candidates are generated lazily per shell quadruple on the owning rank).
     std::vector<std::size_t> my_quads;
+    my_quads.reserve(dynamic_mode ? tasks.size()
+                                  : (tasks.size() / mpi_size) + 1);
     for (std::size_t iq = 0; iq < tasks.size(); ++iq)
     {
-      total_cands += tasks[iq].candidates.size();
       if (dynamic_mode)
       {
         if (!is_done(iq)) my_quads.push_back(iq);
@@ -575,18 +737,7 @@ namespace JT
             (iq % static_cast<std::size_t>(mpi_size) ==
              static_cast<std::size_t>(mpi_rank)) &&
             !is_done(iq);
-        if (owned)
-        {
-          my_quads.push_back(iq);
-          my_cands += tasks[iq].candidates.size();
-        }
-        else
-        {
-          tasks[iq].candidates.clear();
-          tasks[iq].candidates.shrink_to_fit();
-          tasks[iq].cand_irreps.clear();
-          tasks[iq].cand_irreps.shrink_to_fit();
-        }
+        if (owned) my_quads.push_back(iq);
       }
     }
 
@@ -594,15 +745,13 @@ namespace JT
     {
       std::cerr << "[" << tag << "] Rank " << mpi_rank
                 << ": dynamic queue over " << my_quads.size()
-                << " shell quadruples (" << total_cands << " candidates, batch="
-                << dyn_batch << ")" << std::endl;
+                << " shell quadruples (batch=" << dyn_batch << ")" << std::endl;
     }
     else
     {
       std::cerr << "[" << tag << "] Rank " << mpi_rank << ": processing "
                 << my_quads.size() << " / " << tasks.size()
-                << " shell quadruples (" << my_cands << " / " << total_cands
-                << " candidates)" << std::endl;
+                << " shell quadruples" << std::endl;
     }
 
     // Flush chunk size in candidate tensors (SAM_EXPAND_FLUSH_CHUNK, default 2000).
@@ -614,7 +763,7 @@ namespace JT
     const bool memlog = (std::getenv("SAM_EXPAND_MEMLOG") != nullptr);
     const std::size_t coeff_clear_n = [] {
       const char* e = std::getenv("SAM_EXPAND_COEFF_CLEAR");
-      return e ? std::strtoull(e, nullptr, 10) : static_cast<std::size_t>(0);
+      return e ? std::strtoull(e, nullptr, 10) : static_cast<std::size_t>(8);
     }();
 
     const std::string rank_filename =
@@ -661,6 +810,7 @@ namespace JT
     std::size_t chunk_no = 0;
     std::size_t quads_done = 0;
     std::size_t cands_done = 0;
+    std::size_t est_cands_per_quad = 200;
 
 #pragma omp parallel
     {
@@ -693,14 +843,14 @@ namespace JT
           else if (next_lo < my_quads.size())
           {
             base = next_lo;
-            stop = base;
-            std::size_t acc_cands = 0;
-            while (stop < my_quads.size() &&
-                   (stop == base || acc_cands < flush_chunk))
-            {
-              acc_cands += tasks[my_quads[stop]].candidates.size();
-              ++stop;
-            }
+            const std::size_t min_batch =
+                std::min<std::size_t>(static_cast<std::size_t>(nthreads),
+                                      std::max<std::size_t>(1, flush_chunk));
+            const std::size_t max_batch = std::max<std::size_t>(min_batch, 256);
+            std::size_t target =
+                std::max<std::size_t>(1, flush_chunk / est_cands_per_quad);
+            target = std::clamp<std::size_t>(target, min_batch, max_batch);
+            stop = std::min(base + target, my_quads.size());
             next_lo = stop;
             have_work = 1;
           }
@@ -709,12 +859,20 @@ namespace JT
         if (!have_work) break;
 
         // Compute this batch of shell quadruples in parallel across threads.
+        // Candidates are generated lazily per shell quadruple and destroyed
+        // immediately after contraction.
 #pragma omp for schedule(dynamic, 1)
         for (std::size_t k = base; k < stop; ++k)
         {
           const std::size_t iq = my_quads[k];
+          jscheme::ShellQuadTask local_task = tasks[iq];
+          populate_jscheme_task(local_task);
+          if (local_task.candidates.empty()) continue;
+          ++tl_stats[tid].n_shell_quads;
+          tl_stats[tid].n_candidates += local_task.candidates.size();
           jscheme::process_shell_quad(
-              tasks[iq], *provider, cfg, tl_batch[tid], tl_stats[tid]);
+              std::move(local_task), *provider, cfg, tl_batch[tid],
+              tl_stats[tid]);
         } // implicit barrier: batch fully computed before flush
 
         // One thread flushes this batch to the rank file and frees all memory.
@@ -732,32 +890,38 @@ namespace JT
                 ++n_written;
               }
             }
-            tl_batch[t].clear();
+            if (tl_batch[t].capacity() > 4096)
+              U3xU4::MultiShellTensors_phys().swap(tl_batch[t]);
+            else
+              tl_batch[t].clear();
           }
 
-          // Release consumed candidate structures from this batch.
-          for (std::size_t k = base; k < stop; ++k)
+          std::size_t total_cands_now = 0;
+          for (int t = 0; t < nthreads; ++t)
+            total_cands_now += tl_stats[t].n_candidates;
+          const std::size_t batch_cands = total_cands_now - cands_done;
+          cands_done = total_cands_now;
+          const std::size_t batch_quads = stop - base;
+          quads_done += batch_quads;
+          if (batch_quads > 0)
           {
-            const std::size_t iq = my_quads[k];
-            cands_done += tasks[iq].candidates.size();
-            tasks[iq].candidates.clear();
-            tasks[iq].candidates.shrink_to_fit();
-            tasks[iq].cand_irreps.clear();
-            tasks[iq].cand_irreps.shrink_to_fit();
+            est_cands_per_quad =
+                std::max<std::size_t>(1, (batch_cands + batch_quads - 1) /
+                                             batch_quads);
           }
-          quads_done += (stop - base);
 
           trim_heap();
 
+          ++chunk_no;
           double coeff_freed_gb = -1.0;
           if (coeff_clear_n && (chunk_no % coeff_clear_n == 0))
           {
             const double r0 = rss_now_gb();
             u3::clear();
+            u4::clear();
             trim_heap();
             coeff_freed_gb = r0 - rss_now_gb();
           }
-          ++chunk_no;
 
           if (memlog)
           {
@@ -796,8 +960,6 @@ namespace JT
     if (profile)
     {
       jscheme::ProfileStats stats;
-      stats.n_shell_quads = quads_done;
-      stats.n_candidates = cands_done;
       for (int t = 0; t < nthreads; ++t) stats += tl_stats[t];
       jscheme::print_profile(std::cerr, stats, wall_now() - wall_start,
                              wall_enum, wall_expand, mpi_rank);
@@ -989,6 +1151,7 @@ namespace JT
     tasks.clear();
     tasks.shrink_to_fit();
     release_tbme();
+    sam::clear();
   }
 
   // ---------------------------------------------------------------------------

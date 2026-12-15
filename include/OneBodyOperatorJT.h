@@ -31,7 +31,7 @@ namespace JT
 
     std::optional<HO::OBME_scalar> OBME;
 
-    const std::unordered_set<std::string> known_scalar_ops = {
+    inline static const std::unordered_set<std::string> known_scalar_ops = {
         "NumberOp", "L.L", "L.S", "CoMNumberOp", "Kinetic", "Rrel", 
         "Radius", "Radius_p", "Radius_n"};
 

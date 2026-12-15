@@ -41,7 +41,6 @@ namespace JT
                                       const std::array<int, 4>& il_arr)
         {
           const TreeDesc& td = task.tree;
-          const auto& sh = task.shells;
           OrbitalQuad q;
           q.il_arr = il_arr;
           for (int r = 0; r < 4; ++r)
@@ -114,27 +113,53 @@ namespace JT
           return q;
         }
 
-        // Typed multi-index buffers replacing raw stride arithmetic.
-        // WBuffer layout: (ijA1, ijA2, ijR1, ijR2, iJA, iJB, ti)
+        // Compact 4-state index for (SA, JJA) at fixed orbital LA (also used
+        // for (SB, JJB) at fixed LB on BALANCED trees):
+        //   slot 0: S = 0, J = 2*L
+        //   slot 1: S = 2, J = 2*L - 2  (L >= 1)
+        //   slot 2: S = 2, J = 2*L      (L >= 1)
+        //   slot 3: S = 2, J = 2*L + 2
+        inline int sja_slot(int L, int S, int JJ)
+        {
+          if (S == 0) return (JJ == 2 * L) ? 0 : -1;
+          const int d = (JJ - (2 * L - 2)) / 2;
+          if (d < 0 || d > 2 || JJ < std::abs(2 * L - 2)) return -1;
+          return 1 + d;
+        }
+
+        struct VTEntry
+        {
+          int JJab, JJcd;
+          std::array<double, 12> vt;
+        };
+
+        // Typed reusable multi-index buffers (reused across the 4-fold l-loop).
+        // WBuffer layout: (ijA1, ijA2, ijR1, ijR2, iJA, iJB_slot, ti)
+        // For BALANCED trees, |JJB - JJA| <= JJ0 (both even), so iJB_slot =
+        // (JJB - (JJA - JJ0)) / 2 in [0, JJ0] (1 slot for scalar JJ0=0!).
+        // For COMB trees, iJB_slot = (JJB - q.JJB_lo) / 2 in [0, q.n_JJB).
         struct WBuffer
         {
-          int st_JB, st_JA, st_jR2, st_jR1, st_jA2, st_jA1;
+          int n_JB_slots = 0;
+          int st_JB = 0, st_JA = 0, st_jR2 = 0, st_jR1 = 0, st_jA2 = 0, st_jA1 = 0;
           std::vector<double> data;
 
-          WBuffer(const OrbitalQuad& q, int n_t)
-              : st_JB(n_t),
-                st_JA(q.n_JJB * st_JB),
-                st_jR2(q.n_JJA * st_JA),
-                st_jR1(q.nJR2 * st_jR2),
-                st_jA2(q.nJR1 * st_jR1),
-                st_jA1(q.nJ2 * st_jA2),
-                data(q.nJ1 * st_jA1, 0.0)
-          {}
+          void reset(const OrbitalQuad& q, int n_jb, int n_t)
+          {
+            n_JB_slots = n_jb;
+            st_JB = n_t;
+            st_JA = n_JB_slots * st_JB;
+            st_jR2 = q.n_JJA * st_JA;
+            st_jR1 = q.nJR2 * st_jR2;
+            st_jA2 = q.nJR1 * st_jR1;
+            st_jA1 = q.nJ2 * st_jA2;
+            data.assign(static_cast<std::size_t>(q.nJ1) * st_jA1, 0.0);
+          }
 
-          double* at(int ijA1, int ijA2, int ijR1, int ijR2, int iJA, int iJB)
+          double* at(int ijA1, int ijA2, int ijR1, int ijR2, int iJA, int iJB_slot)
           {
             return &data[ijA1 * st_jA1 + ijA2 * st_jA2 + ijR1 * st_jR1 +
-                         ijR2 * st_jR2 + iJA * st_JA + iJB * st_JB];
+                         ijR2 * st_jR2 + iJA * st_JA + iJB_slot * st_JB];
           }
 
           const double* at_ja(int ijA1, int ijA2, int ijR1, int ijR2,
@@ -145,74 +170,81 @@ namespace JT
           }
         };
 
-        // T1Buffer layout: (iLA, iSA, iJA, ijR1, ijR2, iJB, ti)
+        // T1Buffer layout: (iLA, isja [0..3], ijR1, ijR2, iJB_slot, ti)
+        // Replaces 2*n_JJA with the at-most-4 valid (SA, JJA) states per LA,
+        // and uses compact iJB_slot (128x-450x smaller for BALANCED trees).
         struct T1Buffer
         {
-          int st_JB, st_jR2, st_jR1, st_JA, st_SA, st_LA;
+          int n_JB_slots = 0;
+          int st_JB = 0, st_jR2 = 0, st_jR1 = 0, st_sja = 0, st_LA = 0;
           std::vector<double> data;
 
-          T1Buffer(const OrbitalQuad& q, int n_t)
-              : st_JB(n_t),
-                st_jR2(q.n_JJB * st_JB),
-                st_jR1(q.nJR2 * st_jR2),
-                st_JA(q.nJR1 * st_jR1),
-                st_SA(q.n_JJA * st_JA),
-                st_LA(2 * st_SA),
-                data(q.n_LA_loc * st_LA, 0.0)
-          {}
-
-          double* at_jr(int iLA, int iSA, int iJA, int ijR1, int ijR2)
+          void reset(const OrbitalQuad& q, int n_jb, int n_t)
           {
-            return &data[iLA * st_LA + iSA * st_SA + iJA * st_JA +
+            n_JB_slots = n_jb;
+            st_JB = n_t;
+            st_jR2 = n_JB_slots * st_JB;
+            st_jR1 = q.nJR2 * st_jR2;
+            st_sja = q.nJR1 * st_jR1;
+            st_LA = 4 * st_sja;
+            data.assign(static_cast<std::size_t>(q.n_LA_loc) * st_LA, 0.0);
+          }
+
+          double* at_jr(int iLA, int isja, int ijR1, int ijR2)
+          {
+            return &data[iLA * st_LA + isja * st_sja +
                          ijR1 * st_jR1 + ijR2 * st_jR2];
           }
 
-          const double* at_jb(int iLA, int iSA, int iJA, int ijR1, int ijR2,
-                              int iJB) const
+          const double* at_jb(int iLA, int isja, int ijR1, int ijR2,
+                              int iJB_slot) const
           {
-            return &data[iLA * st_LA + iSA * st_SA + iJA * st_JA +
-                         ijR1 * st_jR1 + ijR2 * st_jR2 + iJB * st_JB];
+            return &data[iLA * st_LA + isja * st_sja +
+                         ijR1 * st_jR1 + ijR2 * st_jR2 + iJB_slot * st_JB];
           }
         };
 
-        // T2Balanced layout: (iLA, iSA, iJA, iLB, iSB, iJB, ti)
+        // T2Balanced layout: (iLA, isja [0..3], idLB [0..2*L0_max], isjb [0..3], ti)
+        // Restricts to |LB - LA| <= L0_max and the 4 (S, J) states at each node
+        // (137x-1305x smaller than dense (iLA, iSA, iJA, iLB, iSB, iJB, ti)).
         struct T2Balanced
         {
-          int st_JB, st_SB, st_LB, st_JA, st_SA, st_LA;
+          int st_sjb = 0, st_dLB = 0, st_sja = 0, st_LA = 0;
           std::vector<double> data;
 
-          T2Balanced(const OrbitalQuad& q, int n_LB_loc, int n_t)
-              : st_JB(n_t),
-                st_SB(q.n_JJB * st_JB),
-                st_LB(2 * st_SB),
-                st_JA(n_LB_loc * st_LB),
-                st_SA(q.n_JJA * st_JA),
-                st_LA(2 * st_SA),
-                data(q.n_LA_loc * st_LA, 0.0)
-          {}
-
-          double* at(int iLA, int iSA, int iJA, int iLB, int iSB, int iJB)
+          void reset(const OrbitalQuad& q, int L0_max, int n_t)
           {
-            return &data[iLA * st_LA + iSA * st_SA + iJA * st_JA +
-                         iLB * st_LB + iSB * st_SB + iJB * st_JB];
+            const int n_dLB = 2 * L0_max + 1;
+            st_sjb = n_t;
+            st_dLB = 4 * st_sjb;
+            st_sja = n_dLB * st_dLB;
+            st_LA = 4 * st_sja;
+            data.assign(static_cast<std::size_t>(q.n_LA_loc) * st_LA, 0.0);
+          }
+
+          double* at(int iLA, int isja, int idLB, int isjb)
+          {
+            return &data[iLA * st_LA + isja * st_sja +
+                         idLB * st_dLB + isjb * st_sjb];
           }
         };
 
         // T2Comb layout: (iLA, iSA, iLB, iSB, iJB, ijR2, ti)
         struct T2Comb
         {
-          int st_jR2, st_JB, st_SB, st_LB, st_SA, st_LA;
+          int st_jR2 = 0, st_JB = 0, st_SB = 0, st_LB = 0, st_SA = 0, st_LA = 0;
           std::vector<double> data;
 
-          T2Comb(const OrbitalQuad& q, int n_LB_loc, int n_t)
-              : st_jR2(n_t),
-                st_JB(q.nJR2 * st_jR2),
-                st_SB(q.n_JJB * st_JB),
-                st_LB(2 * st_SB),
-                st_SA(n_LB_loc * st_LB),
-                st_LA(2 * st_SA),
-                data(q.n_LA_loc * st_LA, 0.0)
-          {}
+          void reset(const OrbitalQuad& q, int n_LB_loc, int n_t)
+          {
+            st_jR2 = n_t;
+            st_JB = q.nJR2 * st_jR2;
+            st_SB = q.n_JJB * st_JB;
+            st_LB = 2 * st_SB;
+            st_SA = n_LB_loc * st_LB;
+            st_LA = 2 * st_SA;
+            data.assign(static_cast<std::size_t>(q.n_LA_loc) * st_LA, 0.0);
+          }
 
           double* at(int iLA, int iSA, int iLB, int iSB, int iJB, int ijR2)
           {
@@ -230,6 +262,7 @@ namespace JT
                                      const OrbitalAccumulators& acc,
                                      const OrbitalQuad& q,
                                      WBuffer& W,
+                                     std::vector<VTEntry>& vt_list,
                                      ProfileStats& stats)
         {
           const double t1_0 = now_sec();
@@ -241,12 +274,6 @@ namespace JT
           const int n_t = static_cast<int>(u4.t_triples.size());
           bool any_nz = false;
 
-          struct VTEntry
-          {
-            int JJab, JJcd;
-            std::array<double, 12> vt;
-          };
-          std::vector<VTEntry> vt_list;
           std::array<int, 4> jj_arr;
 
           for (int ijA1 = 0; ijA1 < q.nJ1; ++ijA1)
@@ -328,8 +355,11 @@ namespace JT
 
                     for (int JJB = jB_lo; JJB <= jB_hi; JJB += 2)
                     {
-                      const int iJB = (JJB - q.JJB_lo) / 2;
-                      double* dst = W.at(ijA1, ijA2, ijR1, ijR2, iJA, iJB);
+                      const int iJB_slot = td.balanced
+                          ? ((JJB - (JJA - JJ0)) / 2)
+                          : ((JJB - q.JJB_lo) / 2);
+                      assert(iJB_slot >= 0 && iJB_slot < W.n_JB_slots);
+                      double* dst = W.at(ijA1, ijA2, ijR1, ijR2, iJA, iJB_slot);
                       for (const auto& e : vt_list)
                       {
                         const double rec = recouple_pp_to_tree(
@@ -357,7 +387,7 @@ namespace JT
                                   int n_t, const WBuffer& W, T1Buffer& T1)
         {
           auto& F9 = utils::fanos();
-          const int n_elem = q.n_JJB * n_t;
+          const int n_elem = W.n_JB_slots * n_t;
 
           for (int LA = q.LA_lo; LA <= q.LA_hi; ++LA)
           {
@@ -370,6 +400,8 @@ namespace JT
               for (int JJA = JA_lo; JJA <= JA_hi; JJA += 2)
               {
                 const int iJA = (JJA - q.JJA_lo) / 2;
+                const int isja = sja_slot(LA, SA, JJA);
+                assert(isja >= 0 && isja < 4);
                 for (int ijA1 = 0; ijA1 < q.nJ1; ++ijA1)
                 {
                   const int jA1 = q.j_list[td.iA1][ijA1];
@@ -385,7 +417,7 @@ namespace JT
                       for (int ijR2 = 0; ijR2 < q.nJR2; ++ijR2)
                       {
                         const double* src = W.at_ja(ijA1, ijA2, ijR1, ijR2, iJA);
-                        double* dst = T1.at_jr(iLA, iSA, iJA, ijR1, ijR2);
+                        double* dst = T1.at_jr(iLA, isja, ijR1, ijR2);
                         for (int k = 0; k < n_elem; ++k) dst[k] += fA * src[k];
                       }
                     }
@@ -401,6 +433,7 @@ namespace JT
                                         const U4StageData& u4,
                                         const OrbitalQuad& q,
                                         const T1Buffer& T1,
+                                        T2Balanced& T2,
                                         OrbitalAccumulators& acc,
                                         Eigen::RowVectorXd& M_st,
                                         double t2_0,
@@ -413,10 +446,15 @@ namespace JT
           const int LB_hi_b = q.lR1 + q.lR2;
 
           // Stage 2.2: Node B (j2, j3; JJB) -> (LB, SB, JJB)
-          T2Balanced T2(q, LB_hi_b - LB_lo_b + 1, n_t);
+          // Only (LA, SA, JJA) satisfying |LA - LB| <= L0_max and
+          // |JJA - JJB| <= JJ0 can reach Stage 2.3.
+          T2.reset(q, u4.L0_max, n_t);
           for (int LB = LB_lo_b; LB <= LB_hi_b; ++LB)
           {
-            const int iLB = LB - LB_lo_b;
+            const int LA_s_lo = std::max(q.LA_lo, LB - u4.L0_max);
+            const int LA_s_hi = std::min(q.LA_hi, LB + u4.L0_max);
+            if (LA_s_lo > LA_s_hi) continue;
+
             for (int iSB = 0; iSB < 2; ++iSB)
             {
               const int SB = 2 * iSB;
@@ -424,7 +462,8 @@ namespace JT
               const int JB_hi = std::min(q.JJB_hi, 2 * LB + SB);
               for (int JJB = JB_lo; JJB <= JB_hi; JJB += 2)
               {
-                const int iJB = (JJB - q.JJB_lo) / 2;
+                const int isjb = sja_slot(LB, SB, JJB);
+                assert(isjb >= 0 && isjb < 4);
                 for (int ijR1 = 0; ijR1 < q.nJR1; ++ijR1)
                 {
                   const int j2 = q.j_list[2][ijR1];
@@ -435,15 +474,27 @@ namespace JT
                                               1, 1, SB, j2, j3, JJB});
                     if (fB == 0.0) continue;
 
-                    for (int iLA = 0; iLA < q.n_LA_loc; ++iLA)
+                    for (int LA = LA_s_lo; LA <= LA_s_hi; ++LA)
                     {
+                      const int iLA = LA - q.LA_lo;
+                      const int idLB = LB - (LA - u4.L0_max);
                       for (int iSA = 0; iSA < 2; ++iSA)
                       {
-                        for (int iJA = 0; iJA < q.n_JJA; ++iJA)
+                        const int SA = 2 * iSA;
+                        const int ja_lo = std::max(
+                            {q.JJA_lo, std::abs(2 * LA - SA),
+                             std::abs(JJB - cfg.JJ0)});
+                        const int ja_hi = std::min(
+                            {q.JJA_hi, 2 * LA + SA, JJB + cfg.JJ0});
+                        for (int JJA = ja_lo; JJA <= ja_hi; JJA += 2)
                         {
+                          const int isja = sja_slot(LA, SA, JJA);
+                          const int iJB_slot = (JJB - (JJA - cfg.JJ0)) / 2;
+                          assert(isja >= 0 && isja < 4);
+                          assert(iJB_slot >= 0 && iJB_slot < T1.n_JB_slots);
                           const double* src =
-                              T1.at_jb(iLA, iSA, iJA, ijR1, ijR2, iJB);
-                          double* dst = T2.at(iLA, iSA, iJA, iLB, iSB, iJB);
+                              T1.at_jb(iLA, isja, ijR1, ijR2, iJB_slot);
+                          double* dst = T2.at(iLA, isja, idLB, isjb);
                           for (int ti = 0; ti < n_t; ++ti)
                             dst[ti] += fB * src[ti];
                         }
@@ -478,7 +529,7 @@ namespace JT
                 const int r_idx = acc.find_rest(
                     iL, LA, q.il_arr[acc.r1_slot], q.il_arr[acc.r2_slot], LB);
                 if (r_idx < 0) continue;
-                const int iLB = LB - LB_lo_b;
+                const int idLB = LB - (LA - u4.L0_max);
 
                 M_st.setZero();
                 bool any_M = false;
@@ -486,7 +537,6 @@ namespace JT
                 {
                   const auto& st = u4.st_paths[ist];
                   if (!u2::mult(2 * L0, st.S0, cfg.JJ0)) continue;
-                  const int iSA = st.SA / 2, iSB = st.SB / 2;
                   const int JA_lo = std::max(q.JJA_lo, std::abs(2 * LA - st.SA));
                   const int JA_hi = std::min(q.JJA_hi, 2 * LA + st.SA);
                   const int JB_lo_s = std::max(q.JJB_lo, std::abs(2 * LB - st.SB));
@@ -495,14 +545,14 @@ namespace JT
                   double val = 0.0;
                   for (int JJA = JA_lo; JJA <= JA_hi; JJA += 2)
                   {
-                    const int iJA = (JJA - q.JJA_lo) / 2;
+                    const int isja = sja_slot(LA, st.SA, JJA);
                     const int jb_lo = std::max(JB_lo_s, std::abs(JJA - cfg.JJ0));
                     const int jb_hi = std::min(JB_hi_s, JJA + cfg.JJ0);
                     for (int JJB = jb_lo; JJB <= jb_hi; JJB += 2)
                     {
-                      const int iJB = (JJB - q.JJB_lo) / 2;
+                      const int isjb = sja_slot(LB, st.SB, JJB);
                       const double t2v =
-                          T2.at(iLA, iSA, iJA, iLB, iSB, iJB)[st.t_idx];
+                          T2.at(iLA, isja, idLB, isjb)[st.t_idx];
                       if (t2v == 0.0) continue;
                       val += F9.get({2 * LA, 2 * LB, 2 * L0, st.SA, st.SB,
                                      st.S0, JJA, JJB, cfg.JJ0}) *
@@ -532,6 +582,7 @@ namespace JT
                                     const U4StageData& u4,
                                     const OrbitalQuad& q,
                                     const T1Buffer& T1,
+                                    T2Comb& T2,
                                     OrbitalAccumulators& acc,
                                     Eigen::RowVectorXd& M_st,
                                     double t2_0,
@@ -551,7 +602,7 @@ namespace JT
           }
 
           // Stage 2.2: Node B (JJA, j_iB; JJB) -> (LB, SB, JJB)
-          T2Comb T2(q, LB_hi_c - LB_lo_c + 1, n_t);
+          T2.reset(q, LB_hi_c - LB_lo_c + 1, n_t);
           for (int LA = q.LA_lo; LA <= q.LA_hi; ++LA)
           {
             const int iLA = LA - q.LA_lo;
@@ -577,7 +628,8 @@ namespace JT
                     const int iJB = (JJB - q.JJB_lo) / 2;
                     for (int JJA = JA_lo; JJA <= JA_hi; JJA += 2)
                     {
-                      const int iJA = (JJA - q.JJA_lo) / 2;
+                      const int isja = sja_slot(LA, SA, JJA);
+                      assert(isja >= 0 && isja < 4);
                       for (int ijR1 = 0; ijR1 < q.nJR1; ++ijR1)
                       {
                         const int jB = q.j_list[td.iB][ijR1];
@@ -592,7 +644,7 @@ namespace JT
                         for (int ijR2 = 0; ijR2 < q.nJR2; ++ijR2)
                         {
                           const double* src =
-                              T1.at_jb(iLA, iSA, iJA, ijR1, ijR2, iJB);
+                              T1.at_jb(iLA, isja, ijR1, ijR2, iJB);
                           double* dst = T2.at(iLA, iSA, iLB, iSB, iJB, ijR2);
                           for (int ti = 0; ti < n_t; ++ti)
                             dst[ti] += fB * src[ti];
@@ -686,8 +738,16 @@ namespace JT
                             OrbitalAccumulators& accum,
                             ProfileStats& stats)
       {
+        assert((cfg.JJ0 & 1) == 0);
         const int n_t = static_cast<int>(u4.t_triples.size());
         Eigen::RowVectorXd M_st(static_cast<int>(u4.st_paths.size()));
+
+        // Hoist reusable scratch buffers outside the 4-fold l-loop.
+        WBuffer W;
+        T1Buffer T1;
+        T2Balanced T2_bal;
+        T2Comb T2_comb;
+        std::vector<VTEntry> vt_list;
 
         const auto& lv = accum.l_vals;
         for (int il0 = 0; il0 < static_cast<int>(lv[0].size()); ++il0)
@@ -706,24 +766,25 @@ namespace JT
                     make_orbital_quad(task, cfg, accum, {il0, il1, il2, il3});
                 if (!q.valid) continue;
 
-                WBuffer W(q, n_t);
+                const int n_jb = task.tree.balanced ? (cfg.JJ0 + 1) : q.n_JJB;
+                W.reset(q, n_jb, n_t);
                 if (!eval_and_recouple_step1(task, provider, cfg, u4, accum, q,
-                                             W, stats))
+                                             W, vt_list, stats))
                   continue;
 
                 const double t2_0 = now_sec();
-                T1Buffer T1(q, n_t);
+                T1.reset(q, n_jb, n_t);
                 contract_nodeA_jj2ls(task.tree, q, n_t, W, T1);
 
                 if (task.tree.balanced)
                 {
-                  contract_balanced_jj2ls_u4(cfg, u4, q, T1, accum, M_st,
-                                             t2_0, stats);
+                  contract_balanced_jj2ls_u4(cfg, u4, q, T1, T2_bal, accum,
+                                             M_st, t2_0, stats);
                 }
                 else
                 {
-                  contract_comb_jj2ls_u4(task.tree, cfg, u4, q, T1, accum, M_st,
-                                         t2_0, stats);
+                  contract_comb_jj2ls_u4(task.tree, cfg, u4, q, T1, T2_comb,
+                                         accum, M_st, t2_0, stats);
                 }
               }
             }

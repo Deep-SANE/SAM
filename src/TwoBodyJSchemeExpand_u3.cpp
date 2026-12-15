@@ -21,13 +21,21 @@ namespace JT
     {
       namespace
       {
-        // Deduplicated intermediate U(3) irreps (wA, wB) and adjacency maps.
+        // Deduplicated intermediate U(3) irreps (wA, wB) and flat adjacency tables.
         struct U3TopologyIndex
         {
           std::vector<U3Key> unique_A;
           std::vector<U3Key> unique_B;
           std::vector<std::vector<int>> A_to_Bs;
-          std::map<std::pair<int, int>, std::vector<int>> AB_to_u3paths;
+          int n_B = 0;
+          std::vector<int> ab_to_group; // iA * n_B + iB -> index in ab_pids or -1
+          std::vector<std::pair<int, int>> ab_keys;
+          std::vector<std::vector<int>> ab_pids;
+
+          const std::vector<int>& pids_for(int iA, int iB) const
+          {
+            return ab_pids[ab_to_group[static_cast<std::size_t>(iA) * n_B + iB]];
+          }
         };
 
         U3TopologyIndex build_u3_topology_index(const PathTables& paths)
@@ -43,14 +51,24 @@ namespace JT
               idx.unique_B.push_back(p3.B);
           }
 
+          idx.n_B = static_cast<int>(idx.unique_B.size());
           idx.A_to_Bs.resize(idx.unique_A.size());
+          idx.ab_to_group.assign(idx.unique_A.size() * idx.unique_B.size(), -1);
           for (int ip = 0; ip < static_cast<int>(paths.u3_paths.size()); ++ip)
           {
             const int iA = A_map[paths.u3_paths[ip].A];
             const int iB = B_map[paths.u3_paths[ip].B];
-            auto& vec = idx.AB_to_u3paths[{iA, iB}];
-            if (vec.empty()) idx.A_to_Bs[iA].push_back(iB);
-            vec.push_back(ip);
+            const std::size_t flat = static_cast<std::size_t>(iA) * idx.n_B + iB;
+            int grp = idx.ab_to_group[flat];
+            if (grp < 0)
+            {
+              grp = static_cast<int>(idx.ab_pids.size());
+              idx.ab_to_group[flat] = grp;
+              idx.A_to_Bs[iA].push_back(iB);
+              idx.ab_keys.emplace_back(iA, iB);
+              idx.ab_pids.emplace_back();
+            }
+            idx.ab_pids[grp].push_back(ip);
           }
           return idx;
         }
@@ -211,9 +229,8 @@ namespace JT
           const double t0 = now_sec();
           for (const auto& grp : u4_groups)
           {
-            auto itc = paths.pair_to_cand.find({u3_pidx, grp.u4_path_idx});
-            if (itc == paths.pair_to_cand.end()) continue;
-            const int ic = itc->second;
+            const int ic = paths.find_cand(u3_pidx, grp.u4_path_idx);
+            if (ic < 0) continue;
 
             std::vector<double> strengths(
                 rhomax * grp.etamax * kappa0 * grp.zetamax, 0.0);
@@ -272,20 +289,19 @@ namespace JT
             if (M_full.size() == 0) continue;
             const int n_rest = static_cast<int>(acc.rest_list[iL][LA].size());
 
+            const Eigen::MatrixXd* M_ptr = &M_full;
             Eigen::MatrixXd M_act;
-            if (C_act == nc_all)
-            {
-              M_act = M_full;
-            }
-            else
+            if (C_act != nc_all)
             {
               M_act.resize(acc.nA1 * acc.nA2, n_rest * C_act);
               for (int r = 0; r < n_rest; ++r)
                 for (int ca = 0; ca < C_act; ++ca)
                   M_act.col(r * C_act + ca) =
                       M_full.col(r * nc_all + act_cols[ca]);
+              M_ptr = &M_act;
             }
-            if (cfg.prune_zeros && M_act.lpNorm<Eigen::Infinity>() <= kPruneTol)
+            const Eigen::MatrixXd& M_use = *M_ptr;
+            if (cfg.prune_zeros && M_use.lpNorm<Eigen::Infinity>() <= kPruneTol)
               continue;
 
             cacheA.ensure_built(LA, topo.unique_A, uA1, uA2,
@@ -293,7 +309,7 @@ namespace JT
             if (cacheA.W[LA].size() == 0) continue;
 
             const double t4b_0 = now_sec();
-            N1[LA].noalias() = cacheA.W[LA] * M_act;
+            N1[LA].noalias() = cacheA.W[LA] * M_use;
             stats.t_step4b_u3_gemm += now_sec() - t4b_0;
           }
           return N1;
@@ -305,7 +321,7 @@ namespace JT
             const OrbitalAccumulators& acc, const U3TopologyIndex& topo,
             const ExpandConfig& cfg, int iL, int L0, int C_act,
             const std::vector<U4Group>& u4_groups,
-            const std::vector<Eigen::MatrixXd>& N1,
+            std::vector<Eigen::MatrixXd>& N1,
             const LeafPairU3Cache& cacheA, LeafPairU3Cache& cacheB,
             std::vector<std::vector<LLSSTTBlock>>& cand_blocks,
             ProfileStats& stats)
@@ -314,9 +330,14 @@ namespace JT
           const U3Key uR1 = leaf_u3(task, acc.r1_slot);
           const U3Key uR2 = leaf_u3(task, acc.r2_slot);
 
-          // Stage 4.2: contract (l2, l3) -> (iB, kB) into N2_bal[(LA, LB)]
-          // of shape (n_bk) x (n_ak * C_act).
-          std::map<std::pair<int, int>, Eigen::MatrixXd> N2_bal;
+          // Stage 4.2: contract (l2, l3) -> (iB, kB) into flat-indexed
+          // N2_bal[LA * n_LB_all + LB] of shape (n_bk) x (n_ak * C_act).
+          const int n_LB_all = acc.LB_max + 1;
+          std::vector<Eigen::MatrixXd> N2_bal(
+              static_cast<std::size_t>(acc.LA_max + 1) * n_LB_all);
+          std::vector<std::pair<int, int>> active_lalb;
+          Eigen::MatrixXd slice;
+
           for (int LA = 0; LA <= acc.LA_max; ++LA)
           {
             if (N1[LA].size() == 0) continue;
@@ -327,8 +348,7 @@ namespace JT
             for (int LB = LB_lo; LB <= LB_hi; ++LB)
             {
               const double t_g0 = now_sec();
-              Eigen::MatrixXd slice =
-                  Eigen::MatrixXd::Zero(acc.nR1 * acc.nR2, n_ak * C_act);
+              slice.setZero(acc.nR1 * acc.nR2, n_ak * C_act);
               bool any_s = false;
               for (int ir1 = 0; ir1 < acc.nR1; ++ir1)
               {
@@ -363,14 +383,24 @@ namespace JT
               stats.t_step4b_u3_gemm += now_sec() - t4b_0;
               if (!cfg.prune_zeros ||
                   prod.lpNorm<Eigen::Infinity>() > kPruneTol)
-                N2_bal.emplace(std::make_pair(LA, LB), std::move(prod));
+              {
+                N2_bal[static_cast<std::size_t>(LA) * n_LB_all + LB] =
+                    std::move(prod);
+                active_lalb.emplace_back(LA, LB);
+              }
             }
           }
 
+          // N1 and slice are no longer needed once Stage 4.2 finishes.
+          std::vector<Eigen::MatrixXd>().swap(N1);
+          slice.resize(0, 0);
+
           // Stage 4.3: Root contraction (wA, wB) -> w0
-          for (const auto& [ab_key, pids] : topo.AB_to_u3paths)
+          for (std::size_t g = 0; g < topo.ab_keys.size(); ++g)
           {
-            const int iA = ab_key.first, iB = ab_key.second;
+            const int iA = topo.ab_keys[g].first;
+            const int iB = topo.ab_keys[g].second;
+            const auto& pids = topo.ab_pids[g];
             const auto& wA = topo.unique_A[iA];
             const auto& wB = topo.unique_B[iB];
 
@@ -379,9 +409,8 @@ namespace JT
             std::vector<ABRow> ab_rows;
             std::vector<LALBBlock> lalb_blocks;
 
-            for (const auto& [lalb, mat] : N2_bal)
+            for (const auto& [LA, LB] : active_lalb)
             {
-              const int LA = lalb.first, LB = lalb.second;
               const int offA = cacheA.irrep_off[LA][iA];
               const int offB = cacheB.irrep_off[LB][iB];
               if (offA < 0 || offB < 0) continue;
@@ -399,7 +428,8 @@ namespace JT
             for (std::size_t rr = 0; rr < ab_rows.size(); ++rr)
             {
               const auto& r = ab_rows[rr];
-              const auto& mat = N2_bal.at({r.LA, r.LB});
+              const auto& mat =
+                  N2_bal[static_cast<std::size_t>(r.LA) * n_LB_all + r.LB];
               const int ak = cacheA.irrep_off[r.LA][iA] + r.kA;
               const int bk = cacheB.irrep_off[r.LB][iB] + r.kB;
               M_AB.row(rr) = mat.block(bk, ak * C_act, 1, C_act);
@@ -475,7 +505,9 @@ namespace JT
 
             struct BRow { int LB, kB, ir2; };
             std::vector<std::vector<BRow>> B_rows(Bs.size());
-            std::vector<std::vector<Eigen::RowVectorXd>> B_data(Bs.size());
+            // Flat row-major storage per jb: avoids per-row Eigen::RowVectorXd
+            // heap allocations and wraps zero-copy into Eigen::Map in Stage 4.3.
+            std::vector<std::vector<double>> B_data(Bs.size());
 
             // Stage 4.2: contract (wA, LA, kA) x (uR1, l_iB) -> (wB, LB, kB)
             for (int LB = LB_lo_L0; LB <= LB_hi_L0; ++LB)
@@ -578,26 +610,35 @@ namespace JT
                   for (int kB = 0; kB < kappaB; ++kB)
                   {
                     B_rows[jb].push_back({LB, kB, valid_ir2[j2]});
-                    B_data[jb].push_back(N2_B.block(kB, j2 * C_act, 1, C_act));
+                    auto& dst = B_data[jb];
+                    const std::size_t off = dst.size();
+                    dst.resize(off + static_cast<std::size_t>(C_act));
+                    for (int ca = 0; ca < C_act; ++ca)
+                      dst[off + ca] = N2_B(kB, j2 * C_act + ca);
                   }
                 }
               }
             }
 
             // Stage 4.3: Root contraction (wB, LB) x (uR2, l_i0) -> (w0, L0)
+            using RowMatXd =
+                Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
             for (std::size_t jb = 0; jb < Bs.size(); ++jb)
             {
               if (B_rows[jb].empty()) continue;
               const int iB = Bs[jb];
               const auto& wB = topo.unique_B[iB];
-              const auto& pids = topo.AB_to_u3paths.at({iA, iB});
+              const auto& pids = topo.pids_for(iA, iB);
 
               const int n_br = static_cast<int>(B_rows[jb].size());
-              Eigen::MatrixXd M_AB(n_br, C_act);
-              for (int rr = 0; rr < n_br; ++rr) M_AB.row(rr) = B_data[jb][rr];
+              Eigen::Map<const RowMatXd> M_AB(B_data[jb].data(), n_br, C_act);
               if (cfg.prune_zeros &&
                   M_AB.lpNorm<Eigen::Infinity>() <= kPruneTol)
+              {
+                std::vector<double>().swap(B_data[jb]);
+                std::vector<BRow>().swap(B_rows[jb]);
                 continue;
+              }
 
               // group consecutive rows sharing (LB, ir2) for one U(3) lookup each
               struct LBIR2Block { int LB, ir2, kB_max, off; };
@@ -660,6 +701,8 @@ namespace JT
                 scatter_root_strengths(L0, pid, kappa0, rhomax, S_mat,
                                        u4_groups, paths, cand_blocks, stats);
               }
+              std::vector<double>().swap(B_data[jb]);
+              std::vector<BRow>().swap(B_rows[jb]);
             }
           }
         }
@@ -669,7 +712,7 @@ namespace JT
       contract_u3_and_pack(const ShellQuadTask& task,
                            const PathTables& paths,
                            const U4StageData& u4,
-                           const OrbitalAccumulators& accum,
+                           OrbitalAccumulators& accum,
                            const ExpandConfig& cfg,
                            ProfileStats& stats)
       {
@@ -690,14 +733,21 @@ namespace JT
 
           const auto act_cols =
               find_active_u4_cols(accum, iL, nc_all, cfg.prune_zeros);
-          if (act_cols.empty()) continue;
+          if (act_cols.empty())
+          {
+            std::vector<Eigen::MatrixXd>().swap(accum.N_mat[iL]);
+            continue;
+          }
 
           const auto u4_groups = group_active_u4_cols(u4, iL, act_cols);
           const int C_act = static_cast<int>(act_cols.size());
 
           // Stage 4.1: Node A contraction (shared across all trees)
-          const auto N1 = contract_nodeA_u3(task, accum, topo, cfg, iL, nc_all,
-                                            act_cols, cacheA, stats);
+          auto N1 = contract_nodeA_u3(task, accum, topo, cfg, iL, nc_all,
+                                      act_cols, cacheA, stats);
+
+          // accum.N_mat[iL] is dead once Stage 4.1 produces N1.
+          std::vector<Eigen::MatrixXd>().swap(accum.N_mat[iL]);
 
           // Stages 4.2 + 4.3 + Step 5: topology-specific Node B and Root 0
           if (task.tree.balanced)

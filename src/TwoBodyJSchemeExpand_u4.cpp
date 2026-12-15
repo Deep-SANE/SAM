@@ -276,11 +276,17 @@ namespace JT
             pt.u4_etamax.push_back(ir.etamax);
           }
           pt.cand_u4_idx[ic] = it4->second;
+        }
 
-          auto [pit, inserted] = pt.pair_to_cand.emplace(
-              std::make_pair(pt.cand_u3_idx[ic], pt.cand_u4_idx[ic]),
-              static_cast<int>(ic));
-          assert(inserted);
+        pt.n_u4 = static_cast<int>(pt.u4_paths.size());
+        pt.pair_to_cand.assign(pt.u3_paths.size() * pt.u4_paths.size(), -1);
+        for (std::size_t ic = 0; ic < n_cand; ++ic)
+        {
+          const std::size_t idx =
+              static_cast<std::size_t>(pt.cand_u3_idx[ic]) * pt.n_u4 +
+              pt.cand_u4_idx[ic];
+          assert(pt.pair_to_cand[idx] == -1);
+          pt.pair_to_cand[idx] = static_cast<int>(ic);
         }
         return pt;
       }
