@@ -227,7 +227,8 @@ namespace U3xU4
       if (u.cur_rho_acbd.size() < n_omega) u.cur_rho_acbd.resize(n_omega);
       if (u.cur_eta_acbd.size() < n_omega) u.cur_eta_acbd.resize(n_omega);
 
-      const U3xU4::OmegaElements* prev_omega = nullptr;
+      std::span<const U3xU4::OmegaElement> prev_omega;
+      bool has_prev_omega = false;
       size_t prev_valid_i = first_dep_i;
 
       size_t last_fail_m = 0;
@@ -237,7 +238,7 @@ namespace U3xU4
       {
         const uint32_t orig_idx =
             (branch_perm != nullptr) ? branch_perm[k] : static_cast<uint32_t>(k);
-        const auto& Omega = get_omega(orig_idx);
+        const std::span<const U3xU4::OmegaElement> Omega = get_omega(orig_idx);
         assert(Omega.size() + 1 == ng);
 
         if (last_fail_irr != nullptr &&
@@ -245,13 +246,13 @@ namespace U3xU4
           continue;
 
         size_t start_i = first_dep_i;
-        if (prev_omega != nullptr)
+        if (has_prev_omega)
         {
           while (start_i < prev_valid_i)
           {
             const size_t m =
                 static_cast<size_t>(u.active_prefix[start_i + 1] - 2);
-            if (!same_su3_su4(Omega[m].u3u4(), (*prev_omega)[m].u3u4())) break;
+            if (!same_su3_su4(Omega[m].u3u4(), prev_omega[m].u3u4())) break;
             ++start_i;
           }
         }
@@ -282,7 +283,8 @@ namespace U3xU4
           u.cur_eta_acbd[i] = static_cast<uint16_t>(eta);
         }
 
-        prev_omega = &Omega;
+        prev_omega = Omega;
+        has_prev_omega = true;
         prev_valid_i = i;
 
         if (couple)
@@ -312,10 +314,10 @@ namespace U3xU4
   {
     gammas_ptr = &T.Gammas();
     share_tensor = &T;
-    single_omega = nullptr;
+    single_omega = {};
     const auto& branches = T.Omegas_LLSSTTstrengths();
     return unify_impl(*this, T.Gammas(), branches.size(),
-                      [&](size_t b) -> const OmegaElements&
+                      [&](size_t b) -> std::span<const OmegaElement>
                       { return branches[b].first; },
                       bra, ket, prevalidated, branch_perm);
   }
@@ -328,9 +330,9 @@ namespace U3xU4
   {
     gammas_ptr = &T.Gammas();
     share_tensor = nullptr;
-    single_omega = &T.Omegas();
+    single_omega = T.Omegas();
     return unify_impl(*this, T.Gammas(), 1,
-                      [&](size_t) -> const OmegaElements&
+                      [&](size_t) -> std::span<const OmegaElement>
                       { return T.Omegas(); },
                       bra, ket, prevalidated, branch_perm);
   }
@@ -360,6 +362,13 @@ namespace U3xU4
     if (sc_ptr == nullptr)
     {
       thread_local RmeComputeScratch tl_scratch;
+      thread_local uint64_t tl_epoch = 0;
+      const uint64_t ep = u9_cache_epoch();
+      if (tl_epoch != ep)
+      {
+        tl_scratch.clear();
+        tl_epoch = ep;
+      }
       tl_scratch.u3u9_cache.sync();
       tl_scratch.u4u9_cache.sync();
       sc_ptr = &tl_scratch;
@@ -367,7 +376,7 @@ namespace U3xU4
     auto& sc = *sc_ptr;
     auto& single_bufs = sc.single_bufs;
     auto& prefix_bufs = sc.prefix_bufs;
-    auto& single_ptrs = sc.single_ptrs;
+    auto& single_views = sc.single_views;
     auto& branch_order = sc.branch_order;
     auto& ws = sc.ws;
     auto& u3u9_cache = sc.u3u9_cache;
@@ -375,13 +384,13 @@ namespace U3xU4
 
     if (single_bufs.size() < n_shells) single_bufs.resize(n_shells);
     if (prefix_bufs.size() < n_shells) prefix_bufs.resize(n_shells);
-    single_ptrs.assign(n_shells, nullptr);
+    single_views.assign(n_shells, RmeStepView{});
 
     constexpr double kSqrt2 = 1.4142135623730950488016887242097;
 
-    auto get_single = [&](size_t k) -> const RmeStepBuf*
+    auto get_single = [&](size_t k) -> RmeStepView
     {
-      if (single_ptrs[k] == nullptr)
+      if (single_views[k].data == nullptr)
       {
         const auto& f = bra.gamma[k];
         const auto& i = ket.gamma[k];
@@ -405,7 +414,7 @@ namespace U3xU4
             std::memset(d, 0, amax * amax * sizeof(double));
             for (size_t a = 0; a < amax; ++a) d[a * amax + a] = 1.0;
           }
-          single_ptrs[k] = &sb;
+          single_views[k] = sb;
         }
         else
         {
@@ -420,7 +429,7 @@ namespace U3xU4
             sb.af = sb.ai = sb.a0 = sb.rho = sb.eta = 1;
             if (sb.data.empty()) sb.data.resize(1);
             sb.data[0] = 1.0;
-            single_ptrs[k] = &sb;
+            single_views[k] = sb;
           }
           else if (A_f == 0 && A_i == 1)
           {
@@ -429,7 +438,7 @@ namespace U3xU4
             sb.af = sb.ai = sb.a0 = sb.rho = sb.eta = 1;
             if (sb.data.empty()) sb.data.resize(1);
             sb.data[0] = std::sqrt(2.0 * (n + 1.0) * (n + 2.0));
-            single_ptrs[k] = &sb;
+            single_views[k] = sb;
           }
           else if (A_f == 2 && A_i == 0)
           {
@@ -437,7 +446,7 @@ namespace U3xU4
             sb.af = sb.ai = sb.a0 = sb.rho = sb.eta = 1;
             if (sb.data.empty()) sb.data.resize(1);
             sb.data[0] = kSqrt2;
-            single_ptrs[k] = &sb;
+            single_views[k] = sb;
           }
           else if (A_f == 0 && A_i == 2)
           {
@@ -445,41 +454,47 @@ namespace U3xU4
             sb.af = sb.ai = sb.a0 = sb.rho = sb.eta = 1;
             if (sb.data.empty()) sb.data.resize(1);
             sb.data[0] = -kSqrt2 * std::sqrt(static_cast<double>(i.dim()));
-            single_ptrs[k] = &sb;
+            single_views[k] = sb;
           }
           else if (single_cache != nullptr)
           {
-            // Pointer-stable zero-copy hit directly into SingleRmeThreadCache.
-            single_ptrs[k] = single_cache->get(T, f, i, labels, RMEdb);
+            // Pointer-stable zero-copy hit directly into RME_db DoubleArena.
+            single_views[k] = single_cache->get(T, f, i, labels, RMEdb);
           }
           else
           {
-            auto& sb = single_bufs[k];
-            auto rme = RMEdb.get(T, f, i, labels);
-            assert(!rme.empty());
-            sb.af = rme.afmax();
-            sb.ai = rme.aimax();
-            sb.a0 = rme.a0max();
-            sb.rho = rme.rhomax();
-            sb.eta = rme.etamax();
-            sb.data.assign(rme.data().begin(), rme.data().end());
-            single_ptrs[k] = &sb;
+            // Pointer-stable zero-copy view directly into RME_db DoubleArena.
+            const RmeDataView v = RMEdb.get_view(T, f, i, labels);
+            assert(!v.empty());
+            single_views[k] = {v.data, v.af, v.ai, v.a0, v.rho, v.eta};
           }
         }
       }
-      return single_ptrs[k];
+      return single_views[k];
     };
 
     // Leading spectator skip:
     // Every shell s < first_active is an identity operator with identical
     // bra/ket gammas and omegas, so the combined prefix RME across shells
     // [0 .. first_active - 1] is identically the P x P identity matrix.
-    // When first_active == 0, shell 0 is read directly via get_single(0)
-    // without copying into prefix_bufs[0].
-    const RmeStepBuf* s0_ptr = nullptr;
+    // When first_active == 0 and n_shells > 1, shell 0 is read directly via
+    // s0_view without copying into prefix_bufs[0].
+    RmeStepView s0_view{};
     if (first_active == 0)
     {
-      s0_ptr = get_single(0);
+      s0_view = get_single(0);
+      if (n_shells == 1)
+      {
+        auto& p0 = prefix_bufs[0];
+        p0.af = s0_view.af;
+        p0.ai = s0_view.ai;
+        p0.a0 = s0_view.a0;
+        p0.rho = s0_view.rho;
+        p0.eta = s0_view.eta;
+        const size_t n0 = s0_view.len();
+        double* d0 = rme_detail::ensure_buf(p0.data, n0);
+        if (n0 > 0) std::memcpy(d0, s0_view.data, n0 * sizeof(double));
+      }
     }
     else
     {
@@ -536,23 +551,24 @@ namespace U3xU4
       });
     }
 
-    const U3xU4::OmegaElements* prev_omega = nullptr;
+    std::span<const U3xU4::OmegaElement> prev_omega;
+    bool has_prev_omega = false;
 
     for (size_t idx = 0; idx < n_active; ++idx)
     {
       const size_t active_idx = need_sort ? branch_order[idx] : idx;
       const size_t b = active[active_idx].surviving_pos;
       const uint32_t orig_idx = surviving_omega_idx[b];
-      const auto& cur_omega = orig_omega(orig_idx);
+      const std::span<const U3xU4::OmegaElement> cur_omega = orig_omega(orig_idx);
 
       size_t start_k = (first_active == 0) ? 1 : first_active;
-      if (prev_omega != nullptr && n_shells > 1)
+      if (has_prev_omega && n_shells > 1)
       {
         size_t diff_m = 0;
         while (diff_m < cur_omega.size() &&
-               cur_omega[diff_m].u3u4() == (*prev_omega)[diff_m].u3u4() &&
-               cur_omega[diff_m].rhomax() == (*prev_omega)[diff_m].rhomax() &&
-               cur_omega[diff_m].etamax() == (*prev_omega)[diff_m].etamax())
+               cur_omega[diff_m].u3u4() == prev_omega[diff_m].u3u4() &&
+               cur_omega[diff_m].rhomax() == prev_omega[diff_m].rhomax() &&
+               cur_omega[diff_m].etamax() == prev_omega[diff_m].etamax())
           ++diff_m;
 
         size_t k_reuse = first_active;
@@ -564,9 +580,10 @@ namespace U3xU4
 
       for (size_t k = start_k; k < n_shells; ++k)
       {
-        const RmeStepBuf& RMEsR = *get_single(k);
-        const RmeStepBuf& RMEsL =
-            (k == 1 && first_active == 0) ? *s0_ptr : prefix_bufs[k - 1];
+        const RmeStepView RMEsR = get_single(k);
+        const RmeStepView RMEsL =
+            (k == 1 && first_active == 0) ? s0_view
+                                          : RmeStepView(prefix_bufs[k - 1]);
 
         const U3xU4::irrep& A =
             (k > 1) ? ket.omega[k - 2].u3u4() : ket.gamma[0].u3u4();
@@ -616,12 +633,14 @@ namespace U3xU4
             ws, prefix_bufs[k]);
       }
 
-      prev_omega = &cur_omega;
+      prev_omega = cur_omega;
+      has_prev_omega = true;
 
-      const RmeStepBuf& fin =
-          (n_shells == 1) ? *s0_ptr : prefix_bufs[n_shells - 1];
+      const RmeStepBuf& fin = prefix_bufs[n_shells - 1];
       on_branch(ctx, active_idx, fin, phase);
     }
+
+    sc.maybe_shrink();
   }
 
   void UnifiedShareGammas::compute_RMEs(const ManyNucleonBasis::Irrep& bra,

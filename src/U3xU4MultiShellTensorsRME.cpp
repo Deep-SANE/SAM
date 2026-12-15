@@ -519,26 +519,52 @@ namespace U3xU4
     thread_local std::vector<RmeStepBuf> single_bufs;
     thread_local std::vector<RmeStepBuf> prefix_bufs;
     thread_local rme_detail::RmeContractWorkspace ws;
-    single_bufs.resize(ns);
-    prefix_bufs.resize(ns);
-    std::vector<uint8_t> single_ready(ns, 0);
-
-    auto get_single = [&](size_t k) -> const RmeStepBuf&
+    thread_local uint64_t tl_epoch = 0;
+    const uint64_t ep = u9_cache_epoch();
+    if (tl_epoch != ep)
     {
-      if (!single_ready[k])
+      std::vector<RmeStepBuf>{}.swap(single_bufs);
+      std::vector<RmeStepBuf>{}.swap(prefix_bufs);
+      ws.clear();
+      tl_epoch = ep;
+    }
+    if (single_bufs.size() < ns) single_bufs.resize(ns);
+    if (prefix_bufs.size() < ns) prefix_bufs.resize(ns);
+    std::vector<RmeStepView> single_views(ns);
+
+    auto get_single = [&](size_t k) -> RmeStepView
+    {
+      if (single_views[k].data == nullptr)
       {
-        auto rme = RMEdb.get(Gammas_[k], bra.gamma[k], ket.gamma[k], labels);
-        assert(!rme.empty());
-        auto& sb = single_bufs[k];
-        sb.af = rme.afmax();
-        sb.ai = rme.aimax();
-        sb.a0 = rme.a0max();
-        sb.rho = rme.rhomax();
-        sb.eta = rme.etamax();
-        sb.data.assign(rme.data().begin(), rme.data().end());
-        single_ready[k] = 1;
+        const auto& T = Gammas_[k];
+        const auto& f = bra.gamma[k];
+        const auto& i = ket.gamma[k];
+        const int A_f = f.particles();
+        const int A_i = i.particles();
+        const bool special =
+            T.identity() || (A_i == 0 && (A_f == 1 || A_f == 2)) ||
+            (A_f == 0 && (A_i == 1 || A_i == 2));
+        if (special)
+        {
+          auto rme = RMEdb.get(T, f, i, labels);
+          assert(!rme.empty());
+          auto& sb = single_bufs[k];
+          sb.af = rme.afmax();
+          sb.ai = rme.aimax();
+          sb.a0 = rme.a0max();
+          sb.rho = rme.rhomax();
+          sb.eta = rme.etamax();
+          sb.data.assign(rme.data().begin(), rme.data().end());
+          single_views[k] = sb;
+        }
+        else
+        {
+          const RmeDataView v = RMEdb.get_view(T, f, i, labels);
+          assert(!v.empty());
+          single_views[k] = {v.data, v.af, v.ai, v.a0, v.rho, v.eta};
+        }
       }
-      return single_bufs[k];
+      return single_views[k];
     };
 
     std::vector<sam::RME> RMEs;
@@ -548,18 +574,13 @@ namespace U3xU4
     {
       assert(bra.omega.size() == Omegas_.size());
 
-      const auto& s0 = get_single(0);
-      prefix_bufs[0].af = s0.af;
-      prefix_bufs[0].ai = s0.ai;
-      prefix_bufs[0].a0 = s0.a0;
-      prefix_bufs[0].rho = s0.rho;
-      prefix_bufs[0].eta = s0.eta;
-      prefix_bufs[0].data.assign(s0.data.begin(), s0.data.end());
+      const RmeStepView s0 = get_single(0);
 
       for (size_t k = 1; k < ns; k++)
       {
-        const auto& RMEsR = get_single(k);
-        const auto& RMEsL = prefix_bufs[k - 1];
+        const RmeStepView RMEsR = get_single(k);
+        const RmeStepView RMEsL =
+            (k == 1) ? s0 : RmeStepView(prefix_bufs[k - 1]);
 
         const U3xU4::irrep& A =
             (k > 1) ? ket.omega[k - 2].u3u4() : ket.gamma[0].u3u4();
@@ -609,7 +630,8 @@ namespace U3xU4
             ws, prefix_bufs[k]);
       }
 
-      const auto& fin = prefix_bufs[ns - 1];
+      const RmeStepView fin =
+          (ns == 1) ? s0 : RmeStepView(prefix_bufs[ns - 1]);
       assert(fin.af == alphamax(bra.gamma, bra.omega));
       assert(fin.ai == alphamax(ket.gamma, ket.omega));
       assert(fin.a0 == alphamax(Gammas_, Omegas_));
@@ -619,10 +641,14 @@ namespace U3xU4
       if (phase == -1)
         for (size_t i = 0; i < n_fin; ++i) rmes_out[i] = -fin.data[i];
       else
-        std::memcpy(rmes_out.data(), fin.data.data(), n_fin * sizeof(double));
+        std::memcpy(rmes_out.data(), fin.data, n_fin * sizeof(double));
       RMEs.emplace_back(std::move(rmes_out), fin.af, fin.ai, fin.a0,
                         fin.rho, fin.eta);
     }
+
+    ws.maybe_shrink();
+    for (auto& b : single_bufs) b.maybe_shrink();
+    for (auto& b : prefix_bufs) b.maybe_shrink();
 
     return RMEs;
   }

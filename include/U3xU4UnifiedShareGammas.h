@@ -29,8 +29,8 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
-#include <string_view>
+#include <limits>
+#include <span>
 #include <vector>
 
 #include <boost/container_hash/hash.hpp>
@@ -46,16 +46,16 @@
 namespace U3xU4
 {
   // Per-thread flat-map cache for non-trivial single-shell RMEs, avoiding
-  // shared_mutex / per-file mutex contention and vector copies in RME_db::get
-  // during OpenMP assembly. Entries live in a pointer-stable std::deque so
-  // returned const RmeStepBuf* pointers stay valid across subsequent inserts
-  // (zero-copy hits in compute_RMEs_stream). Instantiated inside #pragma omp
-  // parallel so string_view keys remain valid and memory frees on region exit.
+  // shared_mutex / per-file mutex contention in RME_db::get_view during
+  // OpenMP assembly. Stores compact 24-byte non-owning views directly into
+  // RME_db's pointer-stable DoubleArena (zero double copies, zero per-entry
+  // heap allocations). Instantiated inside #pragma omp parallel so pointers
+  // remain valid until RMEdb.finalize() and memory frees on region exit.
   struct SingleRmeThreadCache
   {
     struct Key
     {
-      std::string_view filename;
+      SingleShellTensorKey tkey;
       uint64_t f_bits;
       uint64_t i_bits;
       bool operator==(const Key&) const = default;
@@ -65,15 +65,27 @@ namespace U3xU4
     {
       size_t operator()(const Key& k) const noexcept
       {
-        size_t h = boost::hash<std::string_view>{}(k.filename);
+        size_t h = SingleShellTensorKeyHash{}(k.tkey);
         boost::hash_combine(h, k.f_bits);
         boost::hash_combine(h, k.i_bits);
         return h;
       }
     };
 
-    std::deque<RmeStepBuf> entries;
-    boost::unordered_flat_map<Key, const RmeStepBuf*, KeyHash> map;
+    struct Entry
+    {
+      const double* data = nullptr;
+      uint16_t af = 0, ai = 0, a0 = 0, rho = 0, eta = 0;
+
+      RmeStepView view() const noexcept
+      {
+        return {data, af, ai, a0, rho, eta};
+      }
+    };
+
+    boost::unordered_flat_map<Key, Entry, KeyHash> map;
+
+    void clear() { decltype(map){}.swap(map); }
 
     static uint64_t pack_gamma(const U3xU4::GammaElement& g)
     {
@@ -86,27 +98,28 @@ namespace U3xU4
               uint64_t(uint8_t(g.n44()));
     }
 
-    const RmeStepBuf* get(const U3xU4::SingleShellTensor& t,
-                          const U3xU4::GammaElement& f,
-                          const U3xU4::GammaElement& i,
-                          const U3xU4::Table_gelfand& labels,
-                          U3xU4::RME_db& RMEdb)
+    RmeStepView get(const U3xU4::SingleShellTensor& t,
+                    const U3xU4::GammaElement& f,
+                    const U3xU4::GammaElement& i,
+                    const U3xU4::Table_gelfand& labels,
+                    U3xU4::RME_db& RMEdb)
     {
-      const Key key{t.filename(), pack_gamma(f), pack_gamma(i)};
-      if (auto it = map.find(key); it != map.end()) return it->second;
+      const Key key{t.structural_key(), pack_gamma(f), pack_gamma(i)};
+      if (auto it = map.find(key); it != map.end()) return it->second.view();
 
-      auto rme = RMEdb.get(t, f, i, labels);
-      assert(!rme.empty());
-      RmeStepBuf buf;
-      buf.af = rme.afmax();
-      buf.ai = rme.aimax();
-      buf.a0 = rme.a0max();
-      buf.rho = rme.rhomax();
-      buf.eta = rme.etamax();
-      buf.data.assign(rme.data().begin(), rme.data().end());
-      const RmeStepBuf* ptr = &entries.emplace_back(std::move(buf));
-      map.emplace(key, ptr);
-      return ptr;
+      const RmeDataView v = RMEdb.get_view(t, f, i, labels);
+      assert(!v.empty());
+      constexpr size_t kMaxU16 = std::numeric_limits<uint16_t>::max();
+      assert(v.af <= kMaxU16 && v.ai <= kMaxU16 && v.a0 <= kMaxU16 &&
+             v.rho <= kMaxU16 && v.eta <= kMaxU16);
+      const Entry e{v.data,
+                    static_cast<uint16_t>(v.af),
+                    static_cast<uint16_t>(v.ai),
+                    static_cast<uint16_t>(v.a0),
+                    static_cast<uint16_t>(v.rho),
+                    static_cast<uint16_t>(v.eta)};
+      map.emplace(key, e);
+      return e.view();
     }
   };
 
@@ -117,11 +130,29 @@ namespace U3xU4
   {
     std::vector<RmeStepBuf> single_bufs;
     std::vector<RmeStepBuf> prefix_bufs;
-    std::vector<const RmeStepBuf*> single_ptrs;
+    std::vector<RmeStepView> single_views;
     std::vector<size_t> branch_order;
     rme_detail::RmeContractWorkspace ws;
     rme_detail::U3U9ThreadCache u3u9_cache;
     rme_detail::U4U9ThreadCache u4u9_cache;
+
+    void maybe_shrink()
+    {
+      ws.maybe_shrink();
+      for (auto& b : single_bufs) b.maybe_shrink();
+      for (auto& b : prefix_bufs) b.maybe_shrink();
+    }
+
+    void clear()
+    {
+      std::vector<RmeStepBuf>{}.swap(single_bufs);
+      std::vector<RmeStepBuf>{}.swap(prefix_bufs);
+      std::vector<RmeStepView>{}.swap(single_views);
+      std::vector<size_t>{}.swap(branch_order);
+      ws.clear();
+      u3u9_cache.clear();
+      u4u9_cache.clear();
+    }
   };
 
   // Selected surviving branch for streaming RME evaluation (post W pre-filter).
@@ -135,7 +166,7 @@ namespace U3xU4
   {
     const SingleShellTensors* gammas_ptr = nullptr;
     const MultiShellTensor_ShareGammas_phys* share_tensor = nullptr;
-    const OmegaElements* single_omega = nullptr;
+    std::span<const OmegaElement> single_omega;
     size_t n_shells = 0;
     size_t first_active = 0;
     size_t first_dep_i = 0;
@@ -187,11 +218,11 @@ namespace U3xU4
 
     const SingleShellTensors& orig_gammas() const { return *gammas_ptr; }
 
-    const OmegaElements& orig_omega(uint32_t orig_omega_idx) const
+    std::span<const OmegaElement> orig_omega(uint32_t orig_omega_idx) const
     {
       return (share_tensor != nullptr)
           ? share_tensor->Omegas_LLSSTTstrengths()[orig_omega_idx].first
-          : *single_omega;
+          : single_omega;
     }
 
     const SingleShellTensor& active_gamma(size_t s) const

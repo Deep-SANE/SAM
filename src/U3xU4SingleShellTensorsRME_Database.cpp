@@ -1,8 +1,14 @@
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstring>
 #include <mutex>
 #include <shared_mutex>
 #include <utility>
-#include <U3xU4SingleShellTensorsRME_Database.h>
+#include <vector>
+
 #include <DataDirectory.h>
+#include <U3xU4SingleShellTensorsRME_Database.h>
 
 #ifdef USE_MPI
 #include <mpi.h>
@@ -14,19 +20,21 @@ namespace U3xU4
                          const U3xU4::GammaElement& i)
   {
     // Pack SU(3) labels into 32-bit key
-    std::array<utils::UInt8, 4> su3key_safe = {f.lam(), f.mu(), 
-                                                   i.lam(), i.mu()};
+    std::array<utils::UInt8, 4> su3key_safe = {f.lam(), f.mu(),
+                                               i.lam(), i.mu()};
     su3key = (uint32_t(su3key_safe[0]) << 24) |
              (uint32_t(su3key_safe[1]) << 16) |
              (uint32_t(su3key_safe[2]) << 8) | uint32_t(su3key_safe[3]);
 
-    // Pack SU(4) labels into 64-bit key
+    // Pack SU(4) labels into 64-bit key (stored split across two uint32_t)
     std::array<utils::UInt8, 6> su4key_safe = {f.P1(), f.P2(), f.P3(),
-                                                   i.P1(), i.P2(), i.P3()};
-    su4key =
+                                               i.P1(), i.P2(), i.P3()};
+    const uint64_t su4 =
         (uint64_t(su4key_safe[0]) << 56) | (uint64_t(su4key_safe[1]) << 48) |
         (uint64_t(su4key_safe[2]) << 40) | (uint64_t(su4key_safe[3]) << 32) |
-        (uint64_t(su4key_safe[4]) << 24) | (uint64_t(su4key_safe[5]) << 16) | 0;
+        (uint64_t(su4key_safe[4]) << 24) | (uint64_t(su4key_safe[5]) << 16);
+    su4_hi = static_cast<uint32_t>(su4 >> 32);
+    su4_lo = static_cast<uint32_t>(su4 & 0xFFFFFFFFULL);
   }
 
   RME_db::RMEFile::RMEFile(const std::string& path_)
@@ -40,33 +48,69 @@ namespace U3xU4
       return;
     }
 
-    // Load all RMEs into memory
-    // std::cout << "Start loading RMEFile" << std::endl;
+    // Load all records into temporary flat buffers, then build one exact-sized
+    // pointer-stable chunk and bulk-load the sorted flat_map (O(R log R), 0
+    // per-record heap allocations).
+    struct RawEntry
+    {
+      RMEKey key;
+      size_t offset;
+      uint32_t len;
+    };
+    std::vector<RawEntry> entries;
+    std::vector<double> values;
+
     file.seekg(0);
     while (true)
     {
-      uint32_t su3;
+      uint32_t su3 = 0;
       utils::readBinary(file, su3);
+      if (!file) break;
 
-      uint64_t su4;
+      uint64_t su4 = 0;
       utils::readBinary(file, su4);
 
-      uint64_t num;
+      uint64_t num = 0;
       utils::readBinary(file, num);
-      if (num == 0) break;
+      if (!file || num == 0) break;
 
-      std::vector<double> rmes(num);
-      utils::readBinary(file, rmes);
+      const size_t off = values.size();
+      values.resize(off + num);
+      file.read(reinterpret_cast<char*>(values.data() + off),
+                static_cast<std::streamsize>(num * sizeof(double)));
+      if (!file)
+      {
+        values.resize(off);
+        break;
+      }
 
-      bytes += num * sizeof(double);
-      rmes_map.emplace(RMEKey(su3, su4), std::move(rmes));
-
-      if (!file) break;
+      entries.push_back({RMEKey(su3, su4), off, static_cast<uint32_t>(num)});
     }
-    // std::cout << "Finish loading RMEFile" << std::endl;
-
-    // Finalize
     file.close();
+
+    if (!entries.empty())
+    {
+      double* base = arena.alloc_exact(values.size());
+      std::memcpy(base, values.data(), values.size() * sizeof(double));
+      bytes = values.size() * sizeof(double);
+
+      // Sort by key and deduplicate (keeping first occurrence, matching emplace)
+      std::stable_sort(entries.begin(), entries.end(),
+                       [](const RawEntry& a, const RawEntry& b)
+                       { return a.key < b.key; });
+
+      std::vector<std::pair<RMEKey, RMEView>> sorted_kv;
+      sorted_kv.reserve(entries.size());
+      for (const auto& e : entries)
+      {
+        if (!sorted_kv.empty() && sorted_kv.back().first == e.key) continue;
+        sorted_kv.emplace_back(e.key, RMEView{base + e.offset, e.len});
+      }
+
+      rmes_map.insert(boost::container::ordered_unique_range,
+                      sorted_kv.begin(), sorted_kv.end());
+    }
+
     initial_size = rmes_map.size();
   }
 
@@ -76,52 +120,69 @@ namespace U3xU4
     return rmes_map.find(key) != rmes_map.end();
   }
 
-  std::vector<double> 
-  RME_db::RMEFile::get_if_exist(const RMEKey& key) const
+  RME_db::RMEView
+  RME_db::RMEFile::get_view_if_exist(const RMEKey& key) const
   {
     std::lock_guard lock(file_mutex_);
+    auto it = rmes_map.find(key);
+    if (it != rmes_map.end()) return it->second;
+    return {};
+  }
 
+  RME_db::RMEView
+  RME_db::RMEFile::append_or_get_view(const RMEKey& key,
+                                      const std::vector<double>& rmes)
+  {
+    std::lock_guard lock(file_mutex_);
     auto it = rmes_map.find(key);
     if (it != rmes_map.end()) return it->second;
 
-    return {};
+    const double* p = arena.push(rmes.data(), rmes.size());
+    RMEView view{p, static_cast<uint32_t>(rmes.size())};
+    rmes_map.emplace(key, view);
+    bytes += rmes.size() * sizeof(double);
+    return view;
+  }
+
+  std::vector<double>
+  RME_db::RMEFile::get_if_exist(const RMEKey& key) const
+  {
+    RMEView v = get_view_if_exist(key);
+    if (v.ptr == nullptr) return {};
+    return std::vector<double>(v.ptr, v.ptr + v.len);
   }
 
   // add new key & rmes to map
   std::vector<double> RME_db::RMEFile::append_or_get(
-    const RMEKey& key, const std::vector<double>& rmes)
+      const RMEKey& key, const std::vector<double>& rmes)
   {
-    std::lock_guard lock(file_mutex_);
-
-    auto [it, inserted] = rmes_map.emplace(key, rmes);
-    if (inserted) bytes += rmes.size() * sizeof(double);
-
-    return it->second;   // if already existed, returns old one
+    RMEView v = append_or_get_view(key, rmes);
+    if (v.ptr == nullptr) return {};
+    return std::vector<double>(v.ptr, v.ptr + v.len);
   }
 
-  RME_db::RMEFile& RME_db::getFile(const std::string& file)
+  RME_db::RMEFile& RME_db::getFile(const U3xU4::SingleShellTensor& t)
   {
-    // Fast read lock
+    const SingleShellTensorKey sk = t.structural_key();
+
+    // Fast read lock (zero string formatting or heap allocation on hit)
     {
       std::shared_lock lock(cache_mutex_);
-      auto it = cache_.find(file);
+      auto it = cache_.find(sk);
       if (it != cache_.end()) return *(it->second);
     }
 
-    // Create file OUTSIDE lock
-    auto path = dir + "/" + file;
+    // Format filename & open file OUTSIDE lock (only once per unique file)
+    auto path = dir + "/" + t.filename();
     auto new_file = std::make_unique<RMEFile>(path);
 
-    // Now exclusive lock to insert
+    // Exclusive lock to insert
     std::unique_lock lock(cache_mutex_);
 
-    // if some thread inserted meanwhile
-    auto it = cache_.find(file);
-    if (it != cache_.end()) return *(it->second);  
+    auto it = cache_.find(sk);
+    if (it != cache_.end()) return *(it->second);
 
-    auto [it_inserted, inserted] =
-      cache_.emplace(file, std::move(new_file));
-
+    auto [it_inserted, inserted] = cache_.emplace(sk, std::move(new_file));
     return *(it_inserted->second);
   }
 
@@ -131,34 +192,36 @@ namespace U3xU4
 
     std::filesystem::create_directories(dir);
 
-    // LAZY: do NOT preload the rmes/ folder. The old body pulled EVERY rme file
-    // into RAM on EVERY rank at construction -- replicated across all ranks on a
-    // node, plus a startup I/O storm (every rank scanning + reading the whole
-    // folder off the shared FS). getFile() loads each file on first access
-    // (thread-safe), so a rank only holds the RME files its own irrep blocks
-    // actually touch, and the reads spread over the compute. Same fix as
-    // SSTDecomp_phys_db.
+    // LAZY: load each file on first access via getFile() (thread-safe).
     cache_.reserve(64);
   }
 
   RME_db::RME_db(int maxShell)
   {
     dir = sam::data_dir() + "/rmes";
-    
+
     std::filesystem::create_directories(dir);
 
-    // LAZY on-demand load (see the default ctor). maxShell is kept for signature
-    // compatibility; getFile() only ever loads requested (hence in-range) files,
-    // so the old shell filter + eager preload are no longer needed.
     (void)maxShell;
     cache_.reserve(64);
   }
 
-  // RME_db::~RME_db()
   void RME_db::finalize()
   {
-    // std::shared_lock cache_lock(cache_mutex_);
     std::unique_lock cache_lock(cache_mutex_);
+
+    auto write_entry = [](std::ostream& out, const RMEKey& key,
+                          const RMEView& view)
+    {
+      utils::writeBinary(out, key.su3key);
+      const uint64_t su4 = key.su4key();
+      utils::writeBinary(out, su4);
+      const uint64_t num = view.len;
+      utils::writeBinary(out, num);
+      if (num > 0)
+        out.write(reinterpret_cast<const char*>(view.ptr),
+                  static_cast<std::streamsize>(num * sizeof(double)));
+    };
 
 #ifdef USE_MPI
     int mpi_rank, mpi_size;
@@ -173,12 +236,13 @@ namespace U3xU4
       if (turn > 0 && mpi_rank == turn)
       {
         int token;
-        MPI_Recv(&token, 1, MPI_INT, turn - 1, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        MPI_Recv(&token, 1, MPI_INT, turn - 1, 0, MPI_COMM_WORLD,
+                 MPI_STATUS_IGNORE);
       }
 
       if (mpi_rank == turn)
       {
-        for (auto& [filename, file_ptr] : cache_)
+        for (auto& [sk, file_ptr] : cache_)
         {
           auto& file = *file_ptr;
           std::lock_guard file_lock(file.file_mutex_);
@@ -195,14 +259,8 @@ namespace U3xU4
                         << file.path << " on rank " << mpi_rank << std::endl;
               continue;
             }
-            for (const auto& [key, rmes] : file.rmes_map)
-            {
-              utils::writeBinary(out, key.su3key);
-              utils::writeBinary(out, key.su4key);
-              uint64_t num = rmes.size();
-              utils::writeBinary(out, num);
-              utils::writeBinary(out, rmes);
-            }
+            for (const auto& [key, view] : file.rmes_map)
+              write_entry(out, key, view);
           }
           else
           {
@@ -212,11 +270,15 @@ namespace U3xU4
             {
               while (true)
               {
-                uint32_t su3; utils::readBinary(in, su3);
-                uint64_t su4; utils::readBinary(in, su4);
-                uint64_t num; utils::readBinary(in, num);
+                uint32_t su3 = 0;
+                utils::readBinary(in, su3);
+                uint64_t su4 = 0;
+                utils::readBinary(in, su4);
+                uint64_t num = 0;
+                utils::readBinary(in, num);
                 if (num == 0 || !in) break;
-                in.seekg(num * sizeof(double), std::ios::cur);
+                in.seekg(static_cast<std::streamoff>(num * sizeof(double)),
+                         std::ios::cur);
                 file.rmes_map.erase(RMEKey(su3, su4));
               }
               in.close();
@@ -231,15 +293,8 @@ namespace U3xU4
                         << file.path << " on rank " << mpi_rank << std::endl;
               continue;
             }
-            for (const auto& [key, rmes] : file.rmes_map)
-            {
-              utils::writeBinary(out, key.su3key);
-              utils::writeBinary(out, key.su4key);
-              
-              uint64_t num = rmes.size();
-              utils::writeBinary(out, num);
-              utils::writeBinary(out, rmes);
-            }
+            for (const auto& [key, view] : file.rmes_map)
+              write_entry(out, key, view);
           }
         }
 
@@ -256,7 +311,7 @@ namespace U3xU4
 #else
     std::cout << "Start destructing RME database" << std::endl;
 
-    for (auto& [filename, file_ptr] : cache_)
+    for (auto& [sk, file_ptr] : cache_)
     {
       auto& file = *file_ptr;
 
@@ -272,27 +327,20 @@ namespace U3xU4
         continue;
       }
 
-      for (const auto& [key, rmes] : file.rmes_map)
-      {
-        utils::writeBinary(out, key.su3key);
-        utils::writeBinary(out, key.su4key);
-
-        uint64_t num = rmes.size();
-        utils::writeBinary(out, num);
-        utils::writeBinary(out, rmes);
-      }
+      for (const auto& [key, view] : file.rmes_map)
+        write_entry(out, key, view);
     }
     std::cout << "Finish destructing RME database" << std::endl;
 #endif
 
-    cache_.clear();
+    decltype(cache_){}.swap(cache_);
   }
 
   std::pair<std::size_t, std::size_t> RME_db::cache_stats() const
   {
     std::shared_lock lock(cache_mutex_);
     std::size_t files = cache_.size(), records = 0;
-    for (const auto& [name, f] : cache_)
+    for (const auto& [sk, f] : cache_)
     {
       std::lock_guard flock(f->file_mutex_);
       records += f->rmes_map.size();
@@ -304,8 +352,47 @@ namespace U3xU4
   {
     std::shared_lock lock(cache_mutex_);
     std::size_t b = 0;
-    for (const auto& [name, f] : cache_) b += f->bytes;
+    for (const auto& [sk, f] : cache_) b += f->bytes;
     return b;
+  }
+
+  RmeDataView RME_db::get_view(const U3xU4::SingleShellTensor& t,
+                               const U3xU4::GammaElement& f,
+                               const U3xU4::GammaElement& i,
+                               const U3xU4::Table_gelfand& labels)
+  {
+    if (t.RME_exist(f, i) == false) return {};
+
+    assert(!t.identity());
+
+    const size_t ai_max = i.alphamax();
+    const size_t af_max = f.alphamax();
+    const size_t t_amax =
+        static_cast<size_t>(t.rho0max()) * static_cast<size_t>(t.eta0max());
+    const auto [rhomax, etamax] = U3xU4::RhoEta(i, t.T(), f);
+
+    const RMEKey key(f, i);
+    auto& rme_file = getFile(t);
+
+    if (RMEView v = rme_file.get_view_if_exist(key); v.ptr != nullptr)
+    {
+      return {v.ptr, af_max, ai_max, t_amax,
+              static_cast<size_t>(rhomax), static_cast<size_t>(etamax)};
+    }
+
+    RMEView final_view;
+#pragma omp critical(compute_rme)
+    {
+      // Re-check under critical in case another thread computed it first.
+      final_view = rme_file.get_view_if_exist(key);
+      if (final_view.ptr == nullptr)
+      {
+        auto rmes = t.RME(f, i, labels);
+        final_view = rme_file.append_or_get_view(key, rmes.data());
+      }
+    }
+    return {final_view.ptr, af_max, ai_max, t_amax,
+            static_cast<size_t>(rhomax), static_cast<size_t>(etamax)};
   }
 
   sam::RME RME_db::get(const U3xU4::SingleShellTensor& t,
@@ -313,8 +400,6 @@ namespace U3xU4
                        const U3xU4::GammaElement& i,
                        const U3xU4::Table_gelfand& labels)
   {
-    // std::cout << "Inside RME_db" << std::endl;
-
     // (1) Check if this RME exists
     if (t.RME_exist(f, i) == false)
       return {};
@@ -331,10 +416,10 @@ namespace U3xU4
       assert(t.rho0max() == 1);
       assert(t.eta0max() == 1);
 
-      // Now calculate RMEs
       std::vector<double> rmes;
-      for (int af = 0; af < af_max; af++)
-        for (int ai = 0; ai < ai_max; ai++)
+      rmes.reserve(af_max * ai_max);
+      for (size_t af = 0; af < af_max; af++)
+        for (size_t ai = 0; ai < ai_max; ai++)
           rmes.push_back((ai == af) ? 1.0 : 0.0);
 
       return {std::move(rmes), af_max, ai_max, 1, 1, 1};
@@ -345,7 +430,6 @@ namespace U3xU4
     int A_i = i.particles(), A_f = f.particles(), n = t.shell();
 
     // (3.1) Special case: <1||a+||0>
-
     if (A_f == 1 && A_i == 0)
     {
       assert(t.num_ads() == 1);
@@ -357,7 +441,6 @@ namespace U3xU4
     }
 
     // (3.2) Special case: <0||a||1>
-
     if (A_f == 0 && A_i == 1)
     {
       assert(t.num_ads() == 0);
@@ -369,7 +452,6 @@ namespace U3xU4
     }
 
     // (3.3) Special case: <2||a+ a+||0>
-
     if (A_f == 2 && A_i == 0)
     {
       assert(t.num_ads() == 2);
@@ -381,7 +463,6 @@ namespace U3xU4
     }
 
     // (3.4) Special case: <0||a a||2>
-
     if (A_f == 0 && A_i == 2)
     {
       assert(t.num_ads() == 0);
@@ -393,46 +474,10 @@ namespace U3xU4
     }
 
     // (3.5) General case
-    RMEKey key(f, i);
-    auto& file = t.filename();
-    auto& rme_file = getFile(file);
+    const RmeDataView view = get_view(t, f, i, labels);
+    if (view.empty()) return {};
 
-    size_t t_amax = t.rho0max() * t.eta0max();
-    auto [rhomax, etamax] = U3xU4::RhoEta(i, t.T(), f);
-
-    // First check under lock (inside get_if_exist)
-    {
-      std::vector<double> rmes = rme_file.get_if_exist(key);
-
-      if (!rmes.empty())
-      {
-        // std::cout << "Found" << std::endl;
-        return {std::move(rmes),
-                af_max,
-                ai_max,
-                t_amax,
-                static_cast<size_t>(rhomax),
-                static_cast<size_t>(etamax)};
-      }
-    }
-
-    //  Compute outside lock
-    std::vector<double> final;
-#pragma omp critical(compute_rme)
-{
-    // std::cout << "Compute f:" << f << " i:" << i << " tensor:" << t << std::endl;
-    auto rmes = t.RME(f, i, labels);
-
-    // Insert (second check inside append_or_get)
-    final = rme_file.append_or_get(key, rmes.data());
-
-    // std::cout << "Finish computing" << std::endl;
-}
-    return {std::move(final),
-            af_max,
-            ai_max,
-            t_amax,
-            static_cast<size_t>(rhomax),
-            static_cast<size_t>(etamax)};
+    std::vector<double> copy(view.data, view.data + view.len());
+    return {std::move(copy), view.af, view.ai, view.a0, view.rho, view.eta};
   }
 } // namespace U3xU4
