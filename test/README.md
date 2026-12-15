@@ -7,9 +7,10 @@ make -j 8 test
 ```
 
 This builds `lib/libsam.a` if needed, compiles every `test_*.cpp` into
-`bin/test/`, and runs each one as a single MPI process. On a cluster, choose
-the launcher with `make test MPIRUN="srun -n 1"`. The tests need no data
-files: each program runs with `SAM_DATA_DIR` set to a fresh temporary
+`bin/test/`, and runs each one as a single MPI process (14 programs, 122 cases,
+~20 s). On a cluster, choose the launcher with `make test MPIRUN="srun -n 1"`,
+or pass `MPIRUN=""` for singleton MPI runs without a launcher. The tests need
+no data files: each program runs with `SAM_DATA_DIR` set to a fresh temporary
 directory, removed afterwards, so your data directory is never touched.
 
 Each case prints `[TEST]` and then `[PASS]` or `[FAIL]` with what went wrong,

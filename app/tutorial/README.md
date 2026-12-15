@@ -42,7 +42,7 @@ interaction.
 |---|---|
 | `MatrixOperatorJT` | Builds the basis (full or truncated), computes the Hamiltonian matrix, prints the lowest eigenvalues and the U(3)/U(4) content of the lowest states, and saves the eigenpairs. |
 | `WavefunctionAnalyzer` | Reads the saved eigenpairs and prints the U(3)/U(4) probabilities again, for more states, without recomputing. |
-| `ObservablesJT` | Reads the saved eigenpairs: radii, moments and B(E2), B(M1) in one nucleus; Gamow-Teller or Fermi transitions between two nuclei (e.g. 6He -> 6Li, after running `MatrixOperatorJT` for 6He too). |
+| `ObservablesJT` | Reads the saved eigenpairs and evaluates radii, moments, and B(E2), B(M1) in one nucleus — or Gamow-Teller / Fermi transitions between two nuclei (e.g. 6He -> 6Li, after running `MatrixOperatorJT` for 6He too) — via matrix-free streaming (no full operator matrix materialized). |
 
 `WavefunctionAnalyzer` and `ObservablesJT` must use the same nucleus, Nmax,
 hw, Hamiltonian and truncation as the `MatrixOperatorJT` run that saved the
@@ -69,7 +69,7 @@ calculation, and stops with a message pointing here when a file is missing.
 | Program | What it does |
 |---|---|
 | `OneBodyOperatorJT` | Expands a one-body operator (radii, E2, M1, Fermi, Gamow-Teller, ...) and writes its file. Seconds. |
-| `TwoBodyOperatorJT` | Expands a two-body operator or interaction (e.g. SRG-evolved or custom potentials not in the release), or extends an existing file to a larger maxShell. Takes ~1 minute up to `maxShell = 14` on a multi-core CPU with the J-scheme expander. |
+| `TwoBodyOperatorJT` | Expands a two-body operator or interaction (e.g. SRG-evolved or custom potentials not in the release), or extends an existing file to a larger maxShell. Takes ~1 minute up to `maxShell = 14` on a multi-core CPU with the low-memory lazy J-scheme expander and dense-channel `TwBME` loader. |
 | `TensorAnalyzer` | Groups the tensors of an expansion by U(3), U(4), L and S, with statistics of their strengths. |
 
 ## Tensors and reduced matrix elements
