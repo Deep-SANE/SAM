@@ -722,7 +722,7 @@ PYBIND11_MODULE(sam, m)
           .def(
               "decomposition",
               [](const U3xU4::ManyNucleonBasis& self)
-              { return self.decomposition(); },
+              { return self.decomposition().to_vector(); },
               "Return the (kmax, LL, zmax, SS, TT, offset) decomposition per "
               "irrep.")
           .def(

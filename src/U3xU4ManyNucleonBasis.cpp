@@ -13,6 +13,9 @@
 #include <utility>
 #include <vector>
 
+#include <boost/container_hash/hash.hpp>
+#include <boost/unordered/unordered_flat_map.hpp>
+
 #include <convert.h>
 #include <ND.h>
 #include <print.h>
@@ -338,17 +341,17 @@ namespace U3xU4
       : basis_(basis)
   { }
 
-  ManyNucleonBasis::Irrep ManyNucleonBasis::IrrepDB::operator[](size_t irrep_id) const
+  void ManyNucleonBasis::IrrepDB::fill(size_t irrep_id, Irrep& res) const
   {
     assert(irrep_id < basis_.irreps_.size());
+
+    res.gamma.clear();
+    res.omega.clear();
 
     auto [dist_id, gamma_id, omega_u4_id, omega_su3_id, offset] =
         basis_.irreps_[irrep_id];
 
     auto dist = basis_.distribution(dist_id);
-
-    // utils::print("dist_id {}: {};\t", dist_id, dist);
-    // utils::print("gamma_id {};\t irrep_id {}\n", gamma_id, irrep_id);
 
     size_t n = 0; // active shell candidate
 
@@ -356,7 +359,7 @@ namespace U3xU4
 
     assert(gamma.size() > 0);
 
-    ManyNucleonBasis::Irrep res; // resulting irrep
+    if (res.gamma.capacity() < gamma.size()) res.gamma.reserve(gamma.size());
 
     // create resulting gamma:
     for (size_t i = 0; i < gamma.size(); i++)
@@ -387,28 +390,33 @@ namespace U3xU4
     {
       assert(omega_u4_id == INVALID_OMEGA_ID);
       assert(omega_su3_id == INVALID_OMEGA_ID);
-
-      return res;
+      return;
     }
-    else
+
+    auto omega_u4 = basis_.omega_u4(omega_u4_id);
+    auto omega_su3 = basis_.omega_su3(omega_su3_id);
+
+    assert(omega_u4.size() == gamma.size() - 1);
+    assert(omega_su3.size() == gamma.size() - 1);
+
+    if (res.omega.capacity() < omega_u4.size())
+      res.omega.reserve(omega_u4.size());
+
+    // combine omega U(4) and SU(3) parts:
+    for (size_t i = 0; i < omega_u4.size(); i++)
     {
-      auto omega_u4 = basis_.omega_u4(omega_u4_id);
-      auto omega_su3 = basis_.omega_su3(omega_su3_id);
+      const auto& oe_u4 = omega_u4[i];
+      const auto& oe_su3 = omega_su3[i];
 
-      assert(omega_u4.size() == gamma.size() - 1);
-      assert(omega_su3.size() == gamma.size() - 1);
-
-      // combine omega U(4) and SU(3) parts:
-      for (size_t i = 0; i < omega_u4.size(); i++)
-      {
-        const auto& oe_u4 = omega_u4[i];
-        const auto& oe_su3 = omega_su3[i];
-
-        res.omega.emplace_back(oe_su3.rhomax, oe_su3.su3, oe_u4.etamax, oe_u4.u4);
-      }
-
-      return res;
+      res.omega.emplace_back(oe_su3.rhomax, oe_su3.su3, oe_u4.etamax, oe_u4.u4);
     }
+  }
+
+  ManyNucleonBasis::Irrep ManyNucleonBasis::IrrepDB::operator[](size_t irrep_id) const
+  {
+    ManyNucleonBasis::Irrep res;
+    fill(irrep_id, res);
+    return res;
   }
 
   size_t ManyNucleonBasis::IrrepDB::offset(size_t irrep_id) const
@@ -469,16 +477,23 @@ namespace U3xU4
 
     shells_.clear();
     gamma_elements_.clear();
-    gammas_.clear();
+    gamma_offsets_.assign(1, 0);
     omega_elements_u4_.clear();
-    omegas_u4_.clear();
+    omega_u4_offsets_.assign(1, 0);
     omega_elements_su3_.clear();
-    omegas_su3_.clear();
+    omega_su3_offsets_.assign(1, 0);
     irreps_.clear();
+    unique_llsstts_.clear();
+    irrep_llsstt_id_.clear();
+    group_dists.clear();
 
     generate_distributions();
     precompute_shell_gammas();
     generate_gammas();
+
+    // Release build-only caches once the basis is constructed.
+    decltype(shell_gamma_cache_){}.swap(shell_gamma_cache_);
+    decltype(shell_TT_min_){}.swap(shell_TT_min_);
   }
 
   size_t ManyNucleonBasis::n_irreps() const { return irreps_.size(); }
@@ -487,9 +502,6 @@ namespace U3xU4
   {
     // configuration of a single shell:
     using ShellConfig = std::vector<DistributionElement>;
-
-    // shell configurations for all subspaces:
-    std::vector<std::set<ShellConfig>> subspaces_configs(Nmax_ + 1);
 
     // (1) the (unique) 0hw shell configuration: protons and neutrons each
     // fill their lowest shells, (n+1)(n+2) per shell. Filling A nucleons
@@ -518,46 +530,87 @@ namespace U3xU4
 
     v0hw_config.resize(D_);
 
-    // there is only one 0hw shell configuration:
-    subspaces_configs[0].insert(std::move(v0hw_config));
+    // (2) generate shell configurations subspace by subspace using two rolling
+    // sets (prev/next), streaming Nmax-parity-matching subspaces directly into
+    // shells_ without retaining all subspaces simultaneously.
+    std::set<ShellConfig> prev_configs;
+    prev_configs.insert(std::move(v0hw_config));
 
-    // (2) generate shell configurations for subspaces 1hw, 2hw, ..., Nmaxhw:
+    if (n0hw_ == 0)
+      for (const auto& cfg : prev_configs)
+        std::ranges::copy(cfg, std::back_inserter(shells_));
 
-    for (size_t Nsubspace = 1; Nsubspace <= Nmax_; Nsubspace++)
+    std::set<ShellConfig> next_configs;
+    ShellConfig new_config(D_);
+    for (size_t Nsubspace = 1; Nsubspace <= static_cast<size_t>(Nmax_);
+         Nsubspace++)
     {
-      auto& subspace_configs = subspaces_configs[Nsubspace];
-      const auto& seed_subspace = subspaces_configs[Nsubspace - 1];
+      next_configs.clear();
 
-      for (const auto& seed_config : seed_subspace)
+      for (const auto& seed_config : prev_configs)
       {
         // try to raise 1 nucleon for each occupied shell:
-        for (size_t q = 0; q < nmax_; q++)
+        for (size_t q = 0; q < static_cast<size_t>(nmax_); q++)
         {
-          auto new_config(seed_config);
-
           // number of nucleons that can fit into next HO shell:
-          auto N = 2 * (q + 2) * (q + 3);
+          const auto N = 2 * (q + 2) * (q + 3);
 
           // if it is possible to raise a nucleon:
-          if (new_config[q] && new_config[q + 1] + 1 <= N)
+          if (seed_config[q] && seed_config[q + 1] + 1 <= N)
           {
-            // raise a nucleon:
+            new_config = seed_config;
             new_config[q] -= 1;
             new_config[q + 1] += 1;
-
-            // add to subspace configurations:
-            subspace_configs.insert(std::move(new_config));
+            next_configs.insert(new_config);
           }
         }
       }
+
+      prev_configs.swap(next_configs);
+
+      if (static_cast<int>(Nsubspace % 2) == n0hw_)
+        for (const auto& cfg : prev_configs)
+          std::ranges::copy(cfg, std::back_inserter(shells_));
     }
-
-    // (3) add the generated Nmax-relevant configurations to the basis:
-
-    for (size_t Nsubspace = n0hw_; Nsubspace <= Nmax_; Nsubspace += 2)
-      for (const auto& subspace_config : subspaces_configs[Nsubspace])
-        std::ranges::copy(subspace_config, std::back_inserter(shells_));
   }
+
+  // Per-distribution memoization of decomposition(hw, u4, su3) -> (local_uid, dim).
+  struct ManyNucleonBasis::LlssttDistCache
+  {
+    struct Key
+    {
+      int n14, n24, n34, n44;
+      int lam, mu;
+      bool operator==(const Key&) const = default;
+    };
+    struct KeyHash
+    {
+      size_t operator()(const Key& k) const noexcept
+      {
+        size_t h = 0;
+        boost::hash_combine(h, k.n14);
+        boost::hash_combine(h, k.n24);
+        boost::hash_combine(h, k.n34);
+        boost::hash_combine(h, k.n44);
+        boost::hash_combine(h, k.lam);
+        boost::hash_combine(h, k.mu);
+        return h;
+      }
+    };
+    struct Entry
+    {
+      uint32_t local_uid; // INVALID_OMEGA_ID when dim == 0
+      int dim;
+    };
+
+    boost::unordered_flat_map<Key, Entry, KeyHash> map;
+
+    static Key make_key(const u4::irrep& u4, const su3::irrep& su3) noexcept
+    {
+      return {u4.n14(), u4.n24(), u4.n34(), u4.n44(),
+              su3.lambda(), su3.mu()};
+    }
+  };
 
   void ManyNucleonBasis::generate_gammas()
   {
@@ -575,68 +628,125 @@ namespace U3xU4
     for (size_t dist_id = 0; dist_id < ndist; dist_id++)
       generate_gammas_for_distribution(dist_id, results[dist_id]);
 
+    // Pre-sum exact sizes across all distributions so global arrays allocate
+    // once with zero geometric growth overhead.
+    size_t tot_ge = 0, tot_g = 0;
+    size_t tot_oe_u4 = 0, tot_ou4 = 0;
+    size_t tot_oe_su3 = 0, tot_osu3 = 0;
+    size_t tot_ir = 0;
+    for (const auto& r : results)
+    {
+      tot_ge += r.gamma_elements.size();
+      tot_g += r.gamma_offsets.size() - 1;
+      tot_oe_u4 += r.omega_elements_u4.size();
+      tot_ou4 += r.omega_u4_offsets.size() - 1;
+      tot_oe_su3 += r.omega_elements_su3.size();
+      tot_osu3 += r.omega_su3_offsets.size() - 1;
+      tot_ir += r.irreps.size();
+    }
+
+    assert(tot_ge <= std::numeric_limits<uint32_t>::max());
+    assert(tot_oe_u4 <= std::numeric_limits<uint32_t>::max());
+    assert(tot_oe_su3 <= std::numeric_limits<uint32_t>::max());
+
+    gamma_elements_.reserve(tot_ge);
+    gamma_offsets_.reserve(tot_g + 1);
+    omega_elements_u4_.reserve(tot_oe_u4);
+    omega_u4_offsets_.reserve(tot_ou4 + 1);
+    omega_elements_su3_.reserve(tot_oe_su3);
+    omega_su3_offsets_.reserve(tot_osu3 + 1);
+    irreps_.reserve(tot_ir);
+    irrep_llsstt_id_.reserve(tot_ir);
+
+    // Globally deduplicate subgroup decomposition tables across distributions
+    // by exact table value so every distinct table is stored once.
+    using LlssttTable = std::vector<std::array<int, 6>>;
+    struct LlssttTableHash
+    {
+      size_t operator()(const LlssttTable& v) const noexcept
+      {
+        return boost::hash<LlssttTable>{}(v);
+      }
+    };
+    boost::unordered_flat_map<LlssttTable, uint32_t, LlssttTableHash>
+        global_llsstt_map;
+    std::vector<uint32_t> llsstt_remap;
+
     // (2) merge in distribution order, rebasing local ids/offsets onto the
-    // global arrays. Because the merge order matches the old sequential order,
-    // the resulting basis is bit-for-bit identical to the serial version.
+    // global arrays and freeing each DistGammaResult immediately as merged.
     for (size_t dist_id = 0; dist_id < ndist; dist_id++)
     {
       DistGammaResult& r = results[dist_id];
 
-      const size_t ge_off     = gamma_elements_.size();
-      const size_t g_off      = gammas_.size();
-      const size_t oe_u4_off  = omega_elements_u4_.size();
-      const size_t ou4_off    = omegas_u4_.size();
-      const size_t oe_su3_off = omega_elements_su3_.size();
-      const size_t osu3_off   = omegas_su3_.size();
-      const size_t irrep_off  = irreps_.size();
-      const uint64_t dim_off  = dim_;
+      const uint32_t ge_off     = static_cast<uint32_t>(gamma_elements_.size());
+      const uint32_t g_off      = static_cast<uint32_t>(gamma_offsets_.size() - 1);
+      const uint32_t oe_u4_off  = static_cast<uint32_t>(omega_elements_u4_.size());
+      const uint32_t ou4_off    = static_cast<uint32_t>(omega_u4_offsets_.size() - 1);
+      const uint32_t oe_su3_off = static_cast<uint32_t>(omega_elements_su3_.size());
+      const uint32_t osu3_off   = static_cast<uint32_t>(omega_su3_offsets_.size() - 1);
+      const size_t irrep_off    = irreps_.size();
+      const uint64_t dim_off    = dim_;
 
-      // gamma elements + gammas
+      // gamma elements + CSR gamma offsets
       gamma_elements_.insert(gamma_elements_.end(),
           std::make_move_iterator(r.gamma_elements.begin()),
           std::make_move_iterator(r.gamma_elements.end()));
-      for (const auto& [b, e] : r.gammas)
-        gammas_.emplace_back(b + ge_off, e + ge_off);
+      for (size_t k = 1; k < r.gamma_offsets.size(); ++k)
+        gamma_offsets_.push_back(r.gamma_offsets[k] + ge_off);
 
-      // omega elements + omegas (U4 and SU3)
+      // omega elements + CSR omega offsets (U4 and SU3)
       omega_elements_u4_.insert(omega_elements_u4_.end(),
           std::make_move_iterator(r.omega_elements_u4.begin()),
           std::make_move_iterator(r.omega_elements_u4.end()));
-      for (const auto& [b, e] : r.omegas_u4)
-        omegas_u4_.emplace_back(b + oe_u4_off, e + oe_u4_off);
+      for (size_t k = 1; k < r.omega_u4_offsets.size(); ++k)
+        omega_u4_offsets_.push_back(r.omega_u4_offsets[k] + oe_u4_off);
 
       omega_elements_su3_.insert(omega_elements_su3_.end(),
           std::make_move_iterator(r.omega_elements_su3.begin()),
           std::make_move_iterator(r.omega_elements_su3.end()));
-      for (const auto& [b, e] : r.omegas_su3)
-        omegas_su3_.emplace_back(b + oe_su3_off, e + oe_su3_off);
+      for (size_t k = 1; k < r.omega_su3_offsets.size(); ++k)
+        omega_su3_offsets_.push_back(r.omega_su3_offsets[k] + oe_su3_off);
 
-      // irreps (rebase gamma_id, omega ids, offset) + aligned LLSSTTs
+      // irreps (rebase gamma_id, omega ids, offset) + deduplicated LLSSTT ids
       for (auto ir : r.irreps)
       {
-        ir.gamma_id += static_cast<uint32_t>(g_off);
+        ir.gamma_id += g_off;
         if (ir.omega_u4_id != INVALID_OMEGA_ID)
-          ir.omega_u4_id += static_cast<uint32_t>(ou4_off);
+          ir.omega_u4_id += ou4_off;
         if (ir.omega_su3_id != INVALID_OMEGA_ID)
-          ir.omega_su3_id += static_cast<uint32_t>(osu3_off);
+          ir.omega_su3_id += osu3_off;
         ir.offset += dim_off;
         irreps_.push_back(ir);
       }
-      LLSSTTs_.insert(LLSSTTs_.end(),
-          std::make_move_iterator(r.LLSSTTs.begin()),
-          std::make_move_iterator(r.LLSSTTs.end()));
+
+      llsstt_remap.resize(r.unique_llsstts.size());
+      for (size_t k = 0; k < r.unique_llsstts.size(); ++k)
+      {
+        auto [it, inserted] = global_llsstt_map.try_emplace(
+            r.unique_llsstts[k], static_cast<uint32_t>(unique_llsstts_.size()));
+        if (inserted) unique_llsstts_.push_back(std::move(r.unique_llsstts[k]));
+        llsstt_remap[k] = it->second;
+      }
+      for (uint32_t luid : r.irrep_llsstt_id)
+        irrep_llsstt_id_.push_back(llsstt_remap[luid]);
 
       // grouping (rebase gamma_id and irrep ids)
       auto& gd = group_dists[dist_id];
+      gd.reserve(r.group.size());
       for (auto& [gamma_id, irrep_ids] : r.group)
       {
         for (auto& id : irrep_ids) id += irrep_off;
-        gd.emplace_back(gamma_id + static_cast<uint32_t>(g_off),
-                        std::move(irrep_ids));
+        gd.emplace_back(gamma_id + g_off, std::move(irrep_ids));
       }
 
       dim_ += r.dim;
+
+      // Release per-distribution temporary buffers immediately to cap peak RSS.
+      r = DistGammaResult{};
     }
+
+    unique_llsstts_.shrink_to_fit();
+    assert(irrep_llsstt_id_.size() == irreps_.size());
   }
 
   void ManyNucleonBasis::generate_gammas_for_distribution(size_t dist_id,
@@ -646,105 +756,152 @@ namespace U3xU4
 
     const auto dist = distribution(dist_id);
 
-    // (1) generate gamma elements for all non-vacant shells:
-
-    // gamma elements for non-vacant shells:
-    std::vector<std::vector<GammaElement>> shells_elements;
-
-    int last_nonempty_shell;
-    for (int n = 0; n < dist.size(); n++)
+    // (1) bind single-shell gamma spans directly (zero vector copies) and
+    // compute distribution-constant quanta / hw / hw_subspace pointer.
+    utils::NDSpan<GammaElement> nds;
+    int quanta = 0;
+    for (int n = 0; n < static_cast<int>(dist.size()); n++)
     {
-      int A = dist[n];
-
+      const int A = dist[n];
       if (A == 0) continue;
 
-      last_nonempty_shell = n;
+      quanta += n * A;
+      // memoized single-shell reduction (read-only during parallel loop)
+      nds.add_dimension(single_shell_gammas(n, A));
+    }
 
-      // memoized single-shell reduction (same (n, A) recurs across dists)
-      shells_elements.push_back(single_shell_gammas(n, A));
+    const int hw = quanta - quanta_0hw;
+    const hw_subspace* sub_ptr = nullptr;
+    if (isTruncated())
+    {
+      for (const auto& subspace : hw_subspaces_)
+      {
+        if (subspace.hw == hw)
+        {
+          sub_ptr = &subspace;
+          break;
+        }
+      }
     }
 
     // (2) gammas = Cartesian product of single-shell gamma elements:
-
-    utils::NDSpan<GammaElement> nds;
-
-    for (const auto& shell_elements : shells_elements)
-      nds.add_dimension(shell_elements);
-
-    auto n_combinations = nds.cardinality();
-    auto n_active_shells = shells_elements.size();
+    const size_t n_combinations = nds.cardinality();
+    const size_t n_active_shells = nds.n_dimensions();
 
     assert(n_active_shells > 0);
 
     std::vector<GammaElement> gamma(n_active_shells);
 
+    // Distribution-local U(4) omega tree cache: many SU(3) gamma tuples share
+    // the exact same single-shell U(4) tuple, so we generate U(4) omegas once
+    // and share their committed omega_u4_id across all matching gammas.
+    std::map<std::vector<u4::irrep>, U4TupleCacheEntry> u4_cache;
+    std::vector<u4::irrep> u4_key;
+    if (n_active_shells > 1) u4_key.resize(n_active_shells);
+
+    // Per-distribution memoization of decomposition(hw, u4, su3) -> unique id.
+    LlssttDistCache llsstt_cache;
+
+    auto couple_u4 = [](const auto& first, const auto& second, auto& stack)
+    {
+      auto [u4s, mults] = u4::decomposition(first.u4, second.u4);
+
+      for (size_t i = 0; i < u4s.size(); i++)
+        stack.emplace(mults[i], u4s[i]);
+    };
+
     // add gammas to basis:
-    for (unsigned index = 0; index < n_combinations; index++)
+    for (size_t index = 0; index < n_combinations; index++)
     {
       nds.extract_multi_element(index, gamma);
-
-      // add gamma to basis (distribution-local ids):
-
-      auto gamma_id = r.gammas.size();
-
-      auto begin = r.gamma_elements.size();
-      auto end = begin + gamma.size();
-      r.gammas.emplace_back(begin, end);
-
-      std::ranges::copy(gamma, std::back_inserter(r.gamma_elements));
 
       // a single gamma element case:
       if (n_active_shells == 1)
       {
         const auto& ge = gamma[0];
 
-        // total quanta is determined from one shell only
-        int quanta = ge.u4.quanta() * last_nonempty_shell;
-        int hw = quanta - quanta_0hw;
-
         bool select = true;
-        if (isTruncated())
+        if (sub_ptr != nullptr)
         {
           u4::irrep u4_(ge.u4.P1(), ge.u4.P2(), ge.u4.P3());
-          for (const auto& subspace : hw_subspaces_)
-          {
-            if (subspace.hw == hw)
-            {
-              select = subspace.U3_selection(ge.su3) &&
-                       subspace.U4_selection(u4_);
-              break;
-            }
-          }
+          select = sub_ptr->U3_selection(ge.su3) &&
+                   sub_ptr->U4_selection(u4_);
         }
         if (!select) continue;
 
-        // auto dim_gamma = ge.alphamax * compute_dim(ge.u4, ge.su3);
-
-        auto [LLSSTTs, dim_irrep] = decomposition(hw, ge.u4, ge.su3);
-        auto dim_gamma = ge.alphamax * dim_irrep;
+        const auto dkey = LlssttDistCache::make_key(ge.u4, ge.su3);
+        auto dit = llsstt_cache.map.find(dkey);
+        if (dit == llsstt_cache.map.end())
+        {
+          auto [tbl, dim_irrep] = decomposition(hw, ge.u4, ge.su3);
+          uint32_t luid = INVALID_OMEGA_ID;
+          if (dim_irrep > 0)
+          {
+            luid = static_cast<uint32_t>(r.unique_llsstts.size());
+            r.unique_llsstts.push_back(std::move(tbl));
+          }
+          dit = llsstt_cache.map
+                    .emplace(dkey, LlssttDistCache::Entry{luid, dim_irrep})
+                    .first;
+        }
+        const auto dim_gamma =
+            static_cast<size_t>(ge.alphamax) * dit->second.dim;
 
         if (dim_gamma > 0)
         {
-          // add irrep to basis:
-          r.group.push_back(
-            {static_cast<uint32_t>(gamma_id), {r.irreps.size()}});
+          const uint32_t gamma_id =
+              static_cast<uint32_t>(r.gamma_offsets.size() - 1);
+          r.gamma_elements.push_back(ge);
+          r.gamma_offsets.push_back(
+              static_cast<uint32_t>(r.gamma_elements.size()));
 
-          r.irreps.emplace_back(dist_id, gamma_id, INVALID_OMEGA_ID,
-                                INVALID_OMEGA_ID, r.dim);
+          r.group.push_back({gamma_id, {r.irreps.size()}});
 
-          r.LLSSTTs.push_back(std::move(LLSSTTs));
+          r.irreps.emplace_back(static_cast<uint32_t>(dist_id), gamma_id,
+                                INVALID_OMEGA_ID, INVALID_OMEGA_ID, r.dim);
+
+          r.irrep_llsstt_id.push_back(dit->second.local_uid);
 
           r.dim += dim_gamma;
         }
       }
       else
       {
-        std::vector<size_t> irrep_ids;
-        // generate omegas for gamma:
-        generate_omegas_for_gamma(dist_id, gamma_id, gamma, r, irrep_ids);
+        for (size_t s = 0; s < n_active_shells; ++s) u4_key[s] = gamma[s].u4;
 
-        r.group.push_back(
-          {static_cast<uint32_t>(gamma_id), std::move(irrep_ids)});
+        auto [it, inserted] = u4_cache.try_emplace(u4_key);
+        auto& u4_entry = it->second;
+        if (inserted)
+        {
+          utils::tree_generator<OmegaElementU4> te_u4;
+          te_u4.generate(gamma, couple_u4, u4_entry.omegas_u4);
+
+          const size_t nu4 = u4_entry.omegas_u4.size();
+          u4_entry.mult_u4.resize(nu4);
+          u4_entry.local_id.assign(nu4, INVALID_OMEGA_ID);
+          u4_entry.selected.resize(nu4);
+          u4_entry.any_selected = false;
+
+          for (size_t i = 0; i < nu4; ++i)
+          {
+            const auto& om = u4_entry.omegas_u4[i];
+            const bool sel =
+                (sub_ptr == nullptr) || sub_ptr->U4_selection(om.back().u4);
+            u4_entry.selected[i] = sel ? 1 : 0;
+            if (sel)
+            {
+              u4_entry.any_selected = true;
+              uint32_t m = 1;
+              for (const auto& oe : om) m *= oe.etamax;
+              u4_entry.mult_u4[i] = m;
+            }
+          }
+        }
+
+        if (!u4_entry.any_selected) continue;
+
+        generate_omegas_for_gamma(dist_id, hw, sub_ptr, gamma, u4_entry,
+                                  llsstt_cache, r);
       }
     }
   }
@@ -951,45 +1108,15 @@ namespace U3xU4
   }
 
   void ManyNucleonBasis::generate_omegas_for_gamma(
-      size_t dist_id, size_t gamma_id, const std::vector<GammaElement>& gamma,
-      DistGammaResult& r, std::vector<size_t>& irrep_ids)
+      size_t dist_id, int hw, const hw_subspace* sub_ptr,
+      const std::vector<GammaElement>& gamma,
+      U4TupleCacheEntry& u4_entry, LlssttDistCache& llsstt_cache,
+      DistGammaResult& r)
   {
-    auto gamma_size = gamma.size();
+    const size_t gamma_size = gamma.size();
     assert(gamma_size > 1);
-    auto omega_size = gamma_size - 1;
 
-    // (1) gamma2omega for U(4):
-
-    std::vector<std::vector<OmegaElementU4>> omegas_u4;
-
-    auto couple_u4 = [](const auto& first, const auto& second, auto& stack)
-    {
-      auto [u4s, mults] = u4::decomposition(first.u4, second.u4);
-
-      for (size_t i = 0; i < u4s.size(); i++)
-        stack.emplace(mults[i], u4s[i]);
-    };
-
-    utils::tree_generator<OmegaElementU4> te_u4;
-
-    te_u4.generate(gamma, couple_u4, omegas_u4);
-
-    // add generated omegas into basis:
-
-    auto first_omega_u4_id = r.omegas_u4.size();
-
-    for (const auto& omega_u4 : omegas_u4)
-    {
-      auto begin = r.omega_elements_u4.size();
-      auto end = begin + omega_size;
-
-      r.omegas_u4.emplace_back(begin, end);
-
-      std::ranges::copy(omega_u4, std::back_inserter(r.omega_elements_u4));
-    }
-
-    // (2) gamma2omega for SU(3):
-
+    // (1) gamma2omega for SU(3) (U(4) omegas are cached per U(4) tuple):
     std::vector<std::vector<OmegaElementSU3>> omegas_su3;
 
     auto couple_su3 = [](const auto& first, const auto& second, auto& stack)
@@ -1001,114 +1128,119 @@ namespace U3xU4
     };
 
     utils::tree_generator<OmegaElementSU3> te_su3;
-
     te_su3.generate(gamma, couple_su3, omegas_su3);
 
-    // add generated omegas into basis:
+    const size_t nsu3 = omegas_su3.size();
+    std::vector<uint8_t> su3_selected(nsu3, 0);
+    std::vector<uint32_t> su3_mult(nsu3, 1);
+    bool any_su3_selected = false;
 
-    auto first_omega_su3_id = r.omegas_su3.size();
-
-    for (const auto& omega_su3 : omegas_su3)
+    for (size_t j = 0; j < nsu3; ++j)
     {
-      auto begin = r.omega_elements_su3.size();
-      auto end = begin + omega_size;
-
-      r.omegas_su3.emplace_back(begin, end);
-
-      std::ranges::copy(omega_su3, std::back_inserter(r.omega_elements_su3));
-    }
-
-    // (3) determine hw subspace & total gamma multiplicity:
-    uint32_t mult_gamma = 1;
-    int quanta = 0;
-
-    auto dist = this->distribution(dist_id);
-    std::vector<uint16_t> active_shells;
-    for (size_t n = 0; n < dist.size(); n++)
-      if (dist[n] > 0) active_shells.push_back(n);
-
-    assert(gamma.size() == active_shells.size());
-
-    for (size_t i = 0; i < gamma.size(); i++)
-    {
-      const auto& ge = gamma[i];
-      mult_gamma *= ge.alphamax;
-      quanta += active_shells[i] * ge.u4.quanta();
-    }
-    int hw = quanta - quanta_0hw;
-
-    // (4) add irreps:
-
-    for (size_t i = 0; i < omegas_u4.size(); i++)
-    {
-      const auto& omega_u4 = omegas_u4[i];
-      const auto& last_oe_u4 = omega_u4.back();
-      auto omega_id_u4 = first_omega_u4_id + i;
-
-      bool select_u4 = true;
-      if (isTruncated())
+      const auto& om = omegas_su3[j];
+      const bool sel =
+          (sub_ptr == nullptr) || sub_ptr->U3_selection(om.back().su3);
+      if (sel)
       {
-        for (const auto& subspace : hw_subspaces_)
-        {
-          if (subspace.hw == hw)
-          {
-            select_u4 = subspace.U4_selection(last_oe_u4.u4);
-            break;
-          }
-        }
+        su3_selected[j] = 1;
+        any_su3_selected = true;
+        uint32_t m = 1;
+        for (const auto& oe : om) m *= oe.rhomax;
+        su3_mult[j] = m;
       }
-      if (!select_u4) continue;
+    }
+    if (!any_su3_selected) return;
 
-      uint32_t mult_u4 = 1;
-      for (const auto& oe_u4 : omega_u4)
-        mult_u4 *= oe_u4.etamax;
+    // (2) total gamma multiplicity:
+    uint32_t mult_gamma = 1;
+    for (const auto& ge : gamma) mult_gamma *= ge.alphamax;
 
-      for (size_t j = 0; j < omegas_su3.size(); j++)
+    // (3) lazily commit gamma, omega_u4 (shared across distribution), and
+    // omega_su3 only when at least one irrep survives (dim_omega > 0):
+    std::vector<uint32_t> su3_local_id(nsu3, INVALID_OMEGA_ID);
+    uint32_t gamma_id = INVALID_OMEGA_ID;
+    std::vector<size_t> irrep_ids;
+
+    const size_t nu4 = u4_entry.omegas_u4.size();
+    for (size_t i = 0; i < nu4; i++)
+    {
+      if (!u4_entry.selected[i]) continue;
+
+      const auto& omega_u4 = u4_entry.omegas_u4[i];
+      const auto& last_oe_u4 = omega_u4.back();
+      const uint32_t mult_gu4 = mult_gamma * u4_entry.mult_u4[i];
+
+      for (size_t j = 0; j < nsu3; j++)
       {
+        if (!su3_selected[j]) continue;
+
         const auto& omega_su3 = omegas_su3[j];
         const auto& last_oe_su3 = omega_su3.back();
-        auto omega_id_su3 = first_omega_su3_id + j;
+        const uint32_t mult = mult_gu4 * su3_mult[j];
 
-        bool select_su3 = true;
-        if (isTruncated())
+        const auto dkey =
+            LlssttDistCache::make_key(last_oe_u4.u4, last_oe_su3.su3);
+        auto dit = llsstt_cache.map.find(dkey);
+        if (dit == llsstt_cache.map.end())
         {
-          for (const auto& subspace : hw_subspaces_)
+          auto [tbl, dim_irrep] =
+              decomposition(hw, last_oe_u4.u4, last_oe_su3.su3);
+          uint32_t luid = INVALID_OMEGA_ID;
+          if (dim_irrep > 0)
           {
-            if (subspace.hw == hw)
-            {
-              select_su3 = subspace.U3_selection(last_oe_su3.su3);
-              break;
-            }
+            luid = static_cast<uint32_t>(r.unique_llsstts.size());
+            r.unique_llsstts.push_back(std::move(tbl));
           }
+          dit = llsstt_cache.map
+                    .emplace(dkey, LlssttDistCache::Entry{luid, dim_irrep})
+                    .first;
         }
-        if (!select_su3) continue;
+        const int dim_irrep = dit->second.dim;
 
-        uint32_t mult_su3 = 1;
-        for (const auto& oe_su3 : omega_su3)
-          mult_su3 *= oe_su3.rhomax;
-
-        auto mult = mult_gamma * mult_u4 * mult_su3;
-
-        // auto dim_irrep = compute_dim(last_oe_u4.u4, last_oe_su3.su3);
-        auto [LLSSTTs, dim_irrep] = 
-                      decomposition(hw, last_oe_u4.u4, last_oe_su3.su3);
-
-        auto dim_omega = mult * dim_irrep;
+        const size_t dim_omega = static_cast<size_t>(mult) * dim_irrep;
 
         if (dim_omega > 0)
         {
-          // add irrep to basis:
+          if (gamma_id == INVALID_OMEGA_ID)
+          {
+            gamma_id = static_cast<uint32_t>(r.gamma_offsets.size() - 1);
+            r.gamma_elements.insert(r.gamma_elements.end(),
+                                    gamma.begin(), gamma.end());
+            r.gamma_offsets.push_back(
+                static_cast<uint32_t>(r.gamma_elements.size()));
+          }
+
+          if (u4_entry.local_id[i] == INVALID_OMEGA_ID)
+          {
+            u4_entry.local_id[i] =
+                static_cast<uint32_t>(r.omega_u4_offsets.size() - 1);
+            r.omega_elements_u4.insert(r.omega_elements_u4.end(),
+                                       omega_u4.begin(), omega_u4.end());
+            r.omega_u4_offsets.push_back(
+                static_cast<uint32_t>(r.omega_elements_u4.size()));
+          }
+
+          if (su3_local_id[j] == INVALID_OMEGA_ID)
+          {
+            su3_local_id[j] =
+                static_cast<uint32_t>(r.omega_su3_offsets.size() - 1);
+            r.omega_elements_su3.insert(r.omega_elements_su3.end(),
+                                        omega_su3.begin(), omega_su3.end());
+            r.omega_su3_offsets.push_back(
+                static_cast<uint32_t>(r.omega_elements_su3.size()));
+          }
+
           irrep_ids.push_back(r.irreps.size());
-
-          r.irreps.emplace_back(dist_id, gamma_id, omega_id_u4, omega_id_su3,
-                                r.dim);
-
-          r.LLSSTTs.push_back(std::move(LLSSTTs));
-
+          r.irreps.emplace_back(static_cast<uint32_t>(dist_id), gamma_id,
+                                u4_entry.local_id[i], su3_local_id[j], r.dim);
+          r.irrep_llsstt_id.push_back(dit->second.local_uid);
           r.dim += dim_omega;
         }
       }
     }
+
+    if (!irrep_ids.empty())
+      r.group.emplace_back(gamma_id, std::move(irrep_ids));
   }
 
 /*

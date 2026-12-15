@@ -3,7 +3,10 @@
 
 #include <array>
 #include <cassert>
+#include <compare>
+#include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <span>
@@ -155,7 +158,168 @@ namespace U3xU4
        */
       Irrep operator[](size_t irrep_id) const;
 
+      /**
+       * Populates an existing Irrep buffer in place (retaining vector capacity
+       * across calls to avoid per-irrep heap allocations in tight loops).
+       *
+       * @param irrep_id ID of the irrep to be loaded.
+       * @param out Destination Irrep buffer (overwritten).
+       */
+      void fill(size_t irrep_id, Irrep& out) const;
+
       size_t offset(size_t irrep_id) const;
+    };
+
+    /**
+     * Lightweight read-only view over the deduplicated per-irrep (LL, SS, TT)
+     * subgroup decomposition tables. Exposes random-access indexing and
+     * iteration identical to std::vector<std::vector<std::array<int, 6>>> with
+     * zero copies, plus explicit/implicit materialization for legacy callers.
+     */
+    class DecompositionView
+    {
+      const std::vector<std::vector<std::array<int, 6>>>* table_ = nullptr;
+      const std::vector<uint32_t>* ids_ = nullptr;
+
+    public:
+      using value_type = std::vector<std::array<int, 6>>;
+      using size_type = size_t;
+      using difference_type = ptrdiff_t;
+      using const_reference = const value_type&;
+      using reference = const_reference;
+
+      class const_iterator
+      {
+      public:
+        using iterator_category = std::random_access_iterator_tag;
+        using value_type = std::vector<std::array<int, 6>>;
+        using difference_type = ptrdiff_t;
+        using pointer = const value_type*;
+        using reference = const value_type&;
+
+      private:
+        const std::vector<value_type>* table_ = nullptr;
+        const uint32_t* ptr_ = nullptr;
+
+      public:
+
+        constexpr const_iterator() noexcept = default;
+        constexpr const_iterator(const std::vector<value_type>* table,
+                                 const uint32_t* ptr) noexcept
+            : table_(table), ptr_(ptr)
+        { }
+
+        reference operator*() const noexcept { return (*table_)[*ptr_]; }
+        pointer operator->() const noexcept { return &(*table_)[*ptr_]; }
+        reference operator[](difference_type n) const noexcept
+        {
+          return (*table_)[ptr_[n]];
+        }
+
+        const_iterator& operator++() noexcept
+        {
+          ++ptr_;
+          return *this;
+        }
+        const_iterator operator++(int) noexcept
+        {
+          auto tmp = *this;
+          ++ptr_;
+          return tmp;
+        }
+        const_iterator& operator--() noexcept
+        {
+          --ptr_;
+          return *this;
+        }
+        const_iterator operator--(int) noexcept
+        {
+          auto tmp = *this;
+          --ptr_;
+          return tmp;
+        }
+        const_iterator& operator+=(difference_type n) noexcept
+        {
+          ptr_ += n;
+          return *this;
+        }
+        const_iterator& operator-=(difference_type n) noexcept
+        {
+          ptr_ -= n;
+          return *this;
+        }
+        friend const_iterator operator+(const_iterator it,
+                                        difference_type n) noexcept
+        {
+          return {it.table_, it.ptr_ + n};
+        }
+        friend const_iterator operator+(difference_type n,
+                                        const_iterator it) noexcept
+        {
+          return {it.table_, it.ptr_ + n};
+        }
+        friend const_iterator operator-(const_iterator it,
+                                        difference_type n) noexcept
+        {
+          return {it.table_, it.ptr_ - n};
+        }
+        friend difference_type operator-(const_iterator a,
+                                         const_iterator b) noexcept
+        {
+          return a.ptr_ - b.ptr_;
+        }
+        friend bool operator==(const_iterator a, const_iterator b) noexcept
+        {
+          return a.ptr_ == b.ptr_;
+        }
+        friend auto operator<=>(const_iterator a, const_iterator b) noexcept
+        {
+          return a.ptr_ <=> b.ptr_;
+        }
+      };
+
+      constexpr DecompositionView() noexcept = default;
+      constexpr DecompositionView(const std::vector<value_type>* table,
+                                  const std::vector<uint32_t>* ids) noexcept
+          : table_(table), ids_(ids)
+      { }
+
+      size_t size() const noexcept { return ids_ ? ids_->size() : 0; }
+      bool empty() const noexcept { return size() == 0; }
+
+      const_reference operator[](size_t irrep_id) const noexcept
+      {
+        return (*table_)[(*ids_)[irrep_id]];
+      }
+      const_reference at(size_t irrep_id) const
+      {
+        return table_->at(ids_->at(irrep_id));
+      }
+      const_reference front() const noexcept { return (*this)[0]; }
+      const_reference back() const noexcept { return (*this)[size() - 1]; }
+
+      const_iterator begin() const noexcept
+      {
+        return {table_, ids_ ? ids_->data() : nullptr};
+      }
+      const_iterator end() const noexcept
+      {
+        return {table_, ids_ ? ids_->data() + ids_->size() : nullptr};
+      }
+      const_iterator cbegin() const noexcept { return begin(); }
+      const_iterator cend() const noexcept { return end(); }
+
+      std::vector<value_type> to_vector() const
+      {
+        std::vector<value_type> out;
+        out.reserve(size());
+        for (size_t i = 0; i < size(); ++i) out.push_back((*this)[i]);
+        return out;
+      }
+
+      // Implicit materialization preserves compatibility with legacy callers
+      // taking const std::vector<std::vector<std::array<int, 6>>>&.
+      operator std::vector<value_type>() const { return to_vector(); }
     };
 
     // **** PUBLIC MEMBER FUNCTIONS  ****
@@ -282,21 +446,35 @@ namespace U3xU4
     struct DistGammaResult
     {
       std::vector<GammaElement> gamma_elements;
-      std::vector<std::pair<size_t, size_t>> gammas;
+      std::vector<uint32_t> gamma_offsets{0};
 
       std::vector<OmegaElementU4> omega_elements_u4;
-      std::vector<std::pair<size_t, size_t>> omegas_u4;
+      std::vector<uint32_t> omega_u4_offsets{0};
 
       std::vector<OmegaElementSU3> omega_elements_su3;
-      std::vector<std::pair<size_t, size_t>> omegas_su3;
+      std::vector<uint32_t> omega_su3_offsets{0};
 
-      std::vector<InternalIrrep> irreps;                 // aligned with LLSSTTs
-      std::vector<std::vector<std::array<int, 6>>> LLSSTTs;
+      std::vector<InternalIrrep> irreps; // aligned with irrep_llsstt_id
+      std::vector<std::vector<std::array<int, 6>>> unique_llsstts;
+      std::vector<uint32_t> irrep_llsstt_id;
 
       std::vector<std::pair<uint32_t, std::vector<size_t>>> group; // gamma->irreps
 
       size_t dim = 0; // total dimension contributed by this distribution
     };
+
+    // Per-distribution cache entry sharing U(4) omega trees across all SU(3)
+    // gamma combinations that have the same single-shell U(4) irrep tuple.
+    struct U4TupleCacheEntry
+    {
+      std::vector<std::vector<OmegaElementU4>> omegas_u4;
+      std::vector<uint32_t> mult_u4;
+      std::vector<uint32_t> local_id;
+      std::vector<uint8_t> selected;
+      bool any_selected = false;
+    };
+
+    struct LlssttDistCache;
 
     // **** PRIVATE MEMBER VARIABLES ****
 
@@ -323,10 +501,10 @@ namespace U3xU4
     std::vector<DistributionElement>
         shells_; // occupancy of shells for distributions
 
-    // (2) gammas:
+    // (2) gammas (CSR offsets into gamma_elements_):
 
     std::vector<GammaElement> gamma_elements_;
-    std::vector<std::pair<size_t, size_t>> gammas_;
+    std::vector<uint32_t> gamma_offsets_{0};
 
     // memoized single-shell gamma elements, keyed by (shell n, particles A).
     std::map<std::pair<int, int>, std::vector<GammaElement>> shell_gamma_cache_;
@@ -337,13 +515,13 @@ namespace U3xU4
     // precompute_shell_gammas). U(4) irreps below it are never reduced.
     std::map<std::pair<int, int>, int> shell_TT_min_;
 
-    // (3) omegas:
+    // (3) omegas (CSR offsets into omega_elements_*_):
 
     std::vector<OmegaElementU4> omega_elements_u4_;
-    std::vector<std::pair<size_t, size_t>> omegas_u4_;
+    std::vector<uint32_t> omega_u4_offsets_{0};
 
     std::vector<OmegaElementSU3> omega_elements_su3_;
-    std::vector<std::pair<size_t, size_t>> omegas_su3_;
+    std::vector<uint32_t> omega_su3_offsets_{0};
 
     inline static const uint32_t INVALID_OMEGA_ID =
         std::numeric_limits<uint32_t>::max();
@@ -352,9 +530,10 @@ namespace U3xU4
 
     std::vector<InternalIrrep> irreps_;
 
-    // (5) subgroup labels:
+    // (5) deduplicated subgroup labels:
 
-    std::vector<std::vector<std::array<int,6>>> LLSSTTs_;
+    std::vector<std::vector<std::array<int, 6>>> unique_llsstts_;
+    std::vector<uint32_t> irrep_llsstt_id_;
 
     // (6) sub-model spaces:
 
@@ -407,7 +586,7 @@ namespace U3xU4
      *
      * @return Number of gammas.
      */
-    auto n_gammas() const { return gammas_.size(); }
+    auto n_gammas() const { return gamma_offsets_.size() - 1; }
 
     /**
      * Returns a gamma by ID.
@@ -418,10 +597,10 @@ namespace U3xU4
      */
     auto gamma(size_t gamma_id) const
     {
-      assert(gamma_id < gammas_.size());
+      assert(gamma_id + 1 < gamma_offsets_.size());
 
-      auto begin_index = gammas_[gamma_id].first;
-      auto end_index = gammas_[gamma_id].second;
+      const auto begin_index = gamma_offsets_[gamma_id];
+      const auto end_index = gamma_offsets_[gamma_id + 1];
 
       assert(end_index <= gamma_elements_.size());
 
@@ -441,10 +620,10 @@ namespace U3xU4
     auto omega_u4(size_t omega_u4_id) const
     {
       assert(omega_u4_id != INVALID_OMEGA_ID);
-      assert(omega_u4_id < omegas_u4_.size());
+      assert(omega_u4_id + 1 < omega_u4_offsets_.size());
 
-      auto begin_index = omegas_u4_[omega_u4_id].first;
-      auto end_index = omegas_u4_[omega_u4_id].second;
+      const auto begin_index = omega_u4_offsets_[omega_u4_id];
+      const auto end_index = omega_u4_offsets_[omega_u4_id + 1];
 
       assert(end_index <= omega_elements_u4_.size());
 
@@ -462,10 +641,10 @@ namespace U3xU4
     auto omega_su3(size_t omega_su3_id) const
     {
       assert(omega_su3_id != INVALID_OMEGA_ID);
-      assert(omega_su3_id < omegas_su3_.size());
+      assert(omega_su3_id + 1 < omega_su3_offsets_.size());
 
-      auto begin_index = omegas_su3_[omega_su3_id].first;
-      auto end_index = omegas_su3_[omega_su3_id].second;
+      const auto begin_index = omega_su3_offsets_[omega_su3_id];
+      const auto end_index = omega_su3_offsets_[omega_su3_id + 1];
 
       assert(end_index <= omega_elements_su3_.size());
 
@@ -576,15 +755,15 @@ namespace U3xU4
       decomposition(int hw, const u4::irrep& u4, const su3::irrep& su3);
 
     /**
-     * Generates omegas for a gamma.
-     *
-     * @param dist_id ID of the gamma distribution.
-     * @param gamma_id ID of the required gamma for which to generate omegas.
+     * Generates omegas for a gamma, lazily committing surviving gamma and omega
+     * entries into `r`.
      */
-    void generate_omegas_for_gamma(size_t dist_id, size_t gamma_id,
+    void generate_omegas_for_gamma(size_t dist_id, int hw,
+                                   const hw_subspace* sub_ptr,
                                    const std::vector<GammaElement>& gamma,
-                                   DistGammaResult& r,
-                                   std::vector<size_t>& irrep_ids);
+                                   U4TupleCacheEntry& u4_entry,
+                                   LlssttDistCache& llsstt_cache,
+                                   DistGammaResult& r);
   
   public:
     // get nucleon counts and model space parameters
@@ -614,10 +793,26 @@ namespace U3xU4
     int TT() const { return TT_; }
 
     // perform decomposition to LL,SS,TT
-    // std::vector<std::vector<std::array<int,6>>> decomposition() const;
-    const std::vector<std::vector<std::array<int,6>>>& decomposition() const
+    DecompositionView decomposition() const noexcept
     {
-      return LLSSTTs_;
+      return DecompositionView(&unique_llsstts_, &irrep_llsstt_id_);
+    }
+    const std::vector<uint32_t>& llsstt_ids() const noexcept
+    {
+      return irrep_llsstt_id_;
+    }
+    uint32_t llsstt_id(size_t irrep_id) const noexcept
+    {
+      return irrep_llsstt_id_[irrep_id];
+    }
+    size_t unique_llsstt_count() const noexcept
+    {
+      return unique_llsstts_.size();
+    }
+    const std::vector<std::array<int, 6>>& unique_llsstt(
+        uint32_t uid) const noexcept
+    {
+      return unique_llsstts_[uid];
     }
     std::vector<std::array<int,6>> decomposition(const Irrep& irr) const;
 
