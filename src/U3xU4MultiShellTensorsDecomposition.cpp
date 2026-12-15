@@ -1,4 +1,12 @@
 #include <cassert>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#endif
 
 #include <ND.h>
 #include <so3Coeffs/SO3_CGC.h>
@@ -7,6 +15,7 @@
 #include <U3SO3xU3SO3.h>
 #include <U4SU2SU2xU4SU2SU2.h>
 
+#include <sam.h>
 #include <U3xU4MultiShellTensors.h>
 #include <U3xU4SingleShellTensors.h>
 
@@ -32,6 +41,172 @@ namespace
 
 namespace U3xU4
 {
+  namespace
+  {
+    // RAII slab buffer: uses POSIX mmap/munmap for large chunks (>= 256 KiB)
+    // so streaming finalization returns physical pages to the OS chunk-by-chunk
+    // instead of pinning them in malloc arenas (macOS MALLOC_LARGE/SMALL).
+    template <typename T>
+    struct ChunkSlab
+    {
+      T* ptr = nullptr;
+      std::size_t cap = 0;
+      std::size_t len = 0;
+      std::size_t mmap_bytes = 0;
+
+      ChunkSlab() = default;
+      explicit ChunkSlab(std::size_t n) : cap(n)
+      {
+        if (n == 0) return;
+        const std::size_t bytes = n * sizeof(T);
+#if defined(__unix__) || defined(__APPLE__)
+        if (bytes >= 256 * 1024)
+        {
+#ifdef MAP_ANON
+          constexpr int kFlags = MAP_PRIVATE | MAP_ANON;
+#else
+          constexpr int kFlags = MAP_PRIVATE | MAP_ANONYMOUS;
+#endif
+          void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, kFlags, -1, 0);
+          if (p != MAP_FAILED)
+          {
+            ptr = static_cast<T*>(p);
+            mmap_bytes = bytes;
+            return;
+          }
+        }
+#endif
+        ptr = new T[n];
+      }
+
+      ChunkSlab(const ChunkSlab&) = delete;
+      ChunkSlab& operator=(const ChunkSlab&) = delete;
+
+      ChunkSlab(ChunkSlab&& o) noexcept
+          : ptr(o.ptr), cap(o.cap), len(o.len), mmap_bytes(o.mmap_bytes)
+      {
+        o.ptr = nullptr;
+        o.cap = o.len = o.mmap_bytes = 0;
+      }
+
+      ChunkSlab& operator=(ChunkSlab&& o) noexcept
+      {
+        if (this != &o)
+        {
+          release();
+          ptr = o.ptr;
+          cap = o.cap;
+          len = o.len;
+          mmap_bytes = o.mmap_bytes;
+          o.ptr = nullptr;
+          o.cap = o.len = o.mmap_bytes = 0;
+        }
+        return *this;
+      }
+
+      ~ChunkSlab() { release(); }
+
+      void release() noexcept
+      {
+        if (!ptr) return;
+#if defined(__unix__) || defined(__APPLE__)
+        if (mmap_bytes > 0)
+          munmap(ptr, mmap_bytes);
+        else
+#endif
+          delete[] ptr;
+        ptr = nullptr;
+        cap = len = mmap_bytes = 0;
+      }
+    };
+
+    // Chunked Expansion builder: accumulates rows in fixed-size slabs without
+    // vector geometric-doubling spikes, then streams Pass 1 (coeffs) and Pass 2
+    // (op_index) into exact-reserved Expansion vectors while immediately
+    // unmapping each slab (~1.01x exact physical footprint, zero slack).
+    struct ExpansionBuilder
+    {
+      uint8_t ncols = 0;
+      uint8_t nops = 0;
+      std::size_t total_rows = 0;
+      std::size_t cur_chunk_rows = 0;
+      std::size_t cur_chunk_cap = 0;
+      std::vector<ChunkSlab<double>> coeff_chunks;
+      std::vector<ChunkSlab<uint16_t>> op_chunks;
+
+      void configure(uint8_t nc, uint8_t no)
+      {
+        ncols = nc;
+        nops = no;
+      }
+
+      void next_chunk()
+      {
+        const std::size_t rows =
+            coeff_chunks.empty()       ? std::size_t(4096)
+            : (coeff_chunks.size() == 1 ? std::size_t(16384)
+                                        : std::size_t(65536));
+        coeff_chunks.emplace_back(rows * ncols);
+        op_chunks.emplace_back(rows * nops);
+        cur_chunk_rows = 0;
+        cur_chunk_cap = rows;
+      }
+
+      void push_row(const double* c,
+                    const Expansion& e1, std::size_t r1,
+                    const Expansion& e2, std::size_t r2)
+      {
+        if (cur_chunk_rows == cur_chunk_cap) next_chunk();
+        auto& cc = coeff_chunks.back();
+        auto& oc = op_chunks.back();
+        std::memcpy(cc.ptr + cc.len, c, ncols * sizeof(double));
+        cc.len += ncols;
+
+        const uint8_t n1 = e1.nops;
+        const uint8_t n2 = e2.nops;
+        std::memcpy(oc.ptr + oc.len,
+                    e1.op_index.data() + r1 * n1,
+                    n1 * sizeof(uint16_t));
+        std::memcpy(oc.ptr + oc.len + n1,
+                    e2.op_index.data() + r2 * n2,
+                    n2 * sizeof(uint16_t));
+        oc.len += n1 + n2;
+
+        ++cur_chunk_rows;
+        ++total_rows;
+      }
+
+      Expansion finish(const HO::Table_nljmjmt* labels)
+      {
+        Expansion out;
+        out.labels = labels;
+        out.coeffs.ncols = ncols;
+        out.nops = nops;
+        if (total_rows == 0) return out;
+
+        // Pass 1: stream coeffs into exact-reserved buffer, unmapping per slab.
+        out.coeffs.data.reserve(total_rows * ncols);
+        for (auto& cc : coeff_chunks)
+        {
+          out.coeffs.data.insert(out.coeffs.data.end(), cc.ptr, cc.ptr + cc.len);
+          cc.release();
+        }
+        decltype(coeff_chunks){}.swap(coeff_chunks);
+
+        // Pass 2: stream packed op_index into exact-reserved buffer, unmapping.
+        out.op_index.reserve(total_rows * nops);
+        for (auto& oc : op_chunks)
+        {
+          out.op_index.insert(out.op_index.end(), oc.ptr, oc.ptr + oc.len);
+          oc.release();
+        }
+        decltype(op_chunks){}.swap(op_chunks);
+
+        return out;
+      }
+    };
+  } // namespace
+
   void report_getStrengths_timing()
   {
 #ifdef TIME_GETSTRENGTHS
@@ -58,29 +233,32 @@ namespace U3xU4
     auto& wigU3SO3db = u3::wigU3SO3db();
     auto& wigU4SU2SU2db = u4::wigU4SU2SU2db();
 
-    Expansion result;
-    result.labels = &labels_;
     std::vector<double> scratch;   // reused per-row accumulator (one allocation)
 
     if (Omegas_.size() == 0)
     {
+      Expansion result;
+      result.labels = &labels_;
       // Delegate to single-shell expansion
       const U3xU4::SingleShellTensor& tadat = Gammas_[0];
+      const U3xU4::irreps o_ads(tadat.Omega_ads().begin(),
+                                tadat.Omega_ads().end());
+      const U3xU4::irreps o_ats(tadat.Omega_ats().begin(),
+                                tadat.Omega_ats().end());
       U3xU4::SingleShellTensor_phys tadat_phys(tadat.shell(), tadat.num_ads(),
-        tadat.num_ats(), tadat.Omega_ads(), tadat.Omega_ats(), tadat.T(),
+        tadat.num_ats(), o_ads, o_ats, tadat.T(),
         rhomax(), etamax(), LL(), SS(), TT(), MMT(), JJ(), MMJ(), labels_);
 
       auto e = db.get_view(tadat_phys);
       result.coeffs.ncols = e->ncols();
       result.nops = e->nops;
-
-      for (size_t i = 0; i < e->rows(); i++)
-      {
-        result.coeffs.push_row(e->coeff_row(i));   // row already contiguous
-        result.append_ops_from(*e, i);
-      }
+      result.coeffs.data = e->coeffs.data;
+      result.op_index = e->op_index;
+      return result;
     }
-    else if (Omegas_.size() == 1)
+
+    ExpansionBuilder builder;
+    if (Omegas_.size() == 1)
     {
       const U3xU4::irrep& T = Omegas_[0];
 
@@ -106,8 +284,6 @@ namespace U3xU4
           int lam2 = pv32.lam(), mu2 = pv32.mu(),
               kappa2 = pv32.kappa(), LL2 = 2 * pv32.L();
 
-          // if (abs(LL1 - LL2) > LL_ || (LL1 + LL2) < LL_) continue;
-
           const auto cgcU3 = wigU3SO3db.get_U3SO3(lam1, mu1, LL1 / 2, 
             lam2, mu2, LL2 / 2, T.lam(), T.mu(), LL() / 2);
 
@@ -122,10 +298,6 @@ namespace U3xU4
             {
               int P12 = pv42.P1(), P22 = pv42.P2(), P32 = pv42.P3(), 
                   zeta2 = pv42.zeta(), SS2 = pv42.SS(), TT2 = pv42.TT();
-
-              // if (abs(SS1 - SS2) > SS_ || (SS1 + SS2) < SS_ ||
-              //     abs(TT1 - TT2) > TT_ || (TT1 + TT2) < TT_)
-              //   continue;
 
               const auto cgcU4 = wigU4SU2SU2db.get_U4SU2SU2(
                   P11, P21, P31, SS1, TT1, P12, P22, P32, SS2, TT2,
@@ -156,25 +328,22 @@ namespace U3xU4
                       if (abs(MMT2) > TT2) continue;
 
                       double cgcT = cgcs.get({TT1, TT2, TT(), MMT1, MMT2, MMT()});
+                      double cgcU2 = U9j * cgcJ * cgcT;
+                      if (std::fabs(cgcU2) < 1e-15) continue;
 
                       U3xU4::SingleShellTensor_phys tadat_phys1(
-                        tadat1.shell(), tadat1.num_ads(), tadat1.num_ats(),
-                        tadat1.Omega_ads(), tadat1.Omega_ats(), tadat1.T(),
-                        tadat1.rho0max(), tadat1.eta0max(), LL1, SS1, TT1,
-                        MMT1, JJ1, MMJ1, labels_);
+                          tadat1, LL1, SS1, TT1, MMT1, JJ1, MMJ1, labels_);
                       auto view1 = db.get_view(tadat_phys1);
 
                       U3xU4::SingleShellTensor_phys tadat_phys2(
-                          tadat2.shell(), tadat2.num_ads(), tadat2.num_ats(),
-                          tadat2.Omega_ads(), tadat2.Omega_ats(), tadat2.T(),
-                          tadat2.rho0max(), tadat2.eta0max(), LL2, SS2, TT2,
-                          MMT2, JJ2, MMJ2, labels_);
+                          tadat2, LL2, SS2, TT2, MMT2, JJ2, MMJ2, labels_);
                       auto view2 = db.get_view(tadat_phys2);
 
                       const std::size_t ncols =
                           rhomax() * etamax() * kappamax() * zetamax();
-                      result.coeffs.ncols = ncols;
-                      result.nops = view1->nops + view2->nops;
+                      builder.configure(
+                          static_cast<uint8_t>(ncols),
+                          static_cast<uint8_t>(view1->nops + view2->nops));
 
                       for (size_t i = 0; i < view1->rows(); i++)
                       {
@@ -200,7 +369,7 @@ namespace U3xU4
                                           scratch[index] +=
                                               cgcU3(k1, k2, k, rho) *
                                               cgcU4(z1, z2, z, eta) *
-                                              U9j * cgcJ * cgcT *
+                                              cgcU2 *
                                               c1[k1 * zeta1 + z1] *
                                               c2[k2 * zeta2 + z2];
                                         }
@@ -210,9 +379,7 @@ namespace U3xU4
                           for (double v : scratch) s2 += v * v;
                           if (s2 < 1e-24) continue;
 
-                          result.coeffs.push_row(scratch.data());
-                          result.append_ops_from(*view1, i);
-                          result.append_ops_from(*view2, j);
+                          builder.push_row(scratch.data(), *view1, i, *view2, j);
                         }
                       }
                     }
@@ -259,8 +426,6 @@ namespace U3xU4
           int lam2 = pv32.lam(), mu2 = pv32.mu(),
               kappa2 = pv32.kappa(), LL2 = 2 * pv32.L();
 
-          // if (abs(LL1 - LL2) > LL_ || (LL1 + LL2) < LL_) continue;
-
           const auto cgcU3 = wigU3SO3db.get_U3SO3(lam1, mu1, LL1 / 2, 
                       lam2, mu2, LL2 / 2, T.lam(), T.mu(), LL() / 2);
 
@@ -275,10 +440,6 @@ namespace U3xU4
             {
               int P12 = pv42.P1(), P22 = pv42.P2(), P32 = pv42.P3(), 
                   zeta2 = pv42.zeta(), SS2 = pv42.SS(), TT2 = pv42.TT();
-
-              // if (abs(SS1 - SS2) > SS_ || (SS1 + SS2) < SS_ ||
-              //     abs(TT1 - TT2) > TT_ || (TT1 + TT2) < TT_)
-              //   continue;
 
               const auto cgcU4 = wigU4SU2SU2db.get_U4SU2SU2(
                   P11, P21, P31, SS1, TT1, P12, P22, P32, SS2, TT2,
@@ -309,12 +470,9 @@ namespace U3xU4
                       if (abs(MMT2) > TT2) continue;
 
                       double cgcT = cgcs.get({TT1, TT2, TT(), MMT1, MMT2, MMT()});
+                      double cgcU2 = U9j * cgcJ * cgcT;
+                      if (std::fabs(cgcU2) < 1e-15) continue;
 
-                      // Even though the extracted tensor is no longer a
-                      // two-body multi-shell tensor, we can still utilize its
-                      // structure to uncouple everything. This extracted tensor
-                      // is supposed to have multiplicities rhomax == etamax ==
-                      // 1
                       U3xU4::TwoBodyMultiShellTensor new_multi_shell_tensor(
                           Gammas_new, Omegas_new, 1, 1,
                           kappa1, LL1, zeta1, SS1, TT1, MMT1, JJ1, MMJ1, {},
@@ -323,16 +481,14 @@ namespace U3xU4
                       Expansion e1 = new_multi_shell_tensor.expand(db);
 
                       U3xU4::SingleShellTensor_phys tadat_phys(
-                          tadat.shell(), tadat.num_ads(), tadat.num_ats(),
-                          tadat.Omega_ads(), tadat.Omega_ats(), tadat.T(),
-                          tadat.rho0max(), tadat.eta0max(), LL2, SS2, TT2, MMT2,
-                          JJ2, MMJ2, labels_);
+                          tadat, LL2, SS2, TT2, MMT2, JJ2, MMJ2, labels_);
                       auto view2 = db.get_view(tadat_phys);
 
                       const std::size_t ncols =
                           rhomax() * etamax() * kappamax() * zetamax();
-                      result.coeffs.ncols = ncols;
-                      result.nops = e1.nops + view2->nops;
+                      builder.configure(
+                          static_cast<uint8_t>(ncols),
+                          static_cast<uint8_t>(e1.nops + view2->nops));
 
                       for (size_t i = 0; i < e1.rows(); i++)
                       {
@@ -356,7 +512,7 @@ namespace U3xU4
                                           scratch[index] +=
                                               cgcU3(k1, k2, k, rho) *
                                               cgcU4(z1, z2, z, eta) *
-                                              U9j * cgcJ * cgcT *
+                                              cgcU2 *
                                               c1[k1 * zeta1 + z1] *
                                               c2[k2 * zeta2 + z2];
                                 }
@@ -365,9 +521,7 @@ namespace U3xU4
                           for (double v : scratch) s2 += v * v;
                           if (s2 < 1e-24) continue;
 
-                          result.coeffs.push_row(scratch.data());
-                          result.append_ops_from(e1, i);
-                          result.append_ops_from(*view2, j);
+                          builder.push_row(scratch.data(), e1, i, *view2, j);
                         }
                       }
                     }
@@ -380,7 +534,7 @@ namespace U3xU4
       }
     }
 
-    return result;
+    return builder.finish(&labels_);
   }
 
   //////////////////// GENERIC MULTI-SHELL TENSORS ////////////////////
@@ -395,19 +549,12 @@ namespace U3xU4
     auto& wigU3SO3db = u3::wigU3SO3db();
     auto& wigU4SU2SU2db = u4::wigU4SU2SU2db();
 
-    Expansion result;
-    result.labels = &labels_;
     std::vector<double> scratch;   // reused per-row accumulator (one allocation)
-    int estimate = 1;
-    for (const auto& G : Gammas())
-    {
-      int n = G.shell(), shell_dim = 2 * (n + 1) * (n + 2);
-      for (int i = 0; i < G.num_ads(); i++) estimate *= shell_dim;
-      for (int i = 0; i < G.num_ats(); i++) estimate *= shell_dim;
-    }
 
     if (Omegas().size() == 0)
     {
+      Expansion result;
+      result.labels = &labels_;
       // Delegate to single-shell expansion
       const U3xU4::SingleShellTensor& t = Gammas()[0];
       U3xU4::SingleShellTensor_phys t_phys(t, LL, SS, TT, MMT(), JJ(), MMJ(), labels_);
@@ -415,16 +562,13 @@ namespace U3xU4
       auto e = db.get_view(t_phys);
       result.coeffs.ncols = e->ncols();
       result.nops = e->nops;
-      result.coeffs.reserve_rows(estimate);
-
-      for (size_t i = 0; i < e->rows(); i++)
-      {
-        result.coeffs.push_row(e->coeff_row(i));   // row already contiguous
-        result.append_ops_from(*e, i);
-      }
+      result.coeffs.data = e->coeffs.data;
+      result.op_index = e->op_index;
+      return result;
     }
-    
-    else if (Omegas().size() == 1)
+
+    ExpansionBuilder builder;
+    if (Omegas().size() == 1)
     {
       // Final coupling
       const U3xU4::OmegaElement& T = Omegas()[0];
@@ -439,11 +583,13 @@ namespace U3xU4
       const U3xU4::SingleShellTensor& t2 = Gammas()[1];
       int alphamax2 = t2.rho0max() * t2.eta0max();
 
-      // Multiplicities
+      // Multiplicities (pre-decoded once outside the row loops)
       utils::NDIndex6 multis;
       multis.add_dimensions(alphamax1, alphamax2, T.rhomax(), 
                             T.etamax(), kappamax, zetamax);
       size_t n_multis = multis.cardinality();
+      std::vector<std::array<size_t, 6>> multi_tbl(n_multis);
+      for (size_t k = 0; k < n_multis; ++k) multis.to_multi(k, multi_tbl[k]);
 
       // Construct physical bases
       u3::physicalvectors pv3s1 = u3::physicalBasis(t1.u3()),
@@ -462,8 +608,6 @@ namespace U3xU4
           int lam2 = pv32.lam(), mu2 = pv32.mu(),
               kappa2 = pv32.kappa(), LL2 = 2 * pv32.L();
 
-          // if (abs(LL1 - LL2) > LL || (LL1 + LL2) < LL) continue;
-
           const auto cgcU3 = wigU3SO3db.get_U3SO3(lam1, mu1, LL1 / 2, 
             lam2, mu2, LL2 / 2, T.lam(), T.mu(), LL / 2);
 
@@ -478,10 +622,6 @@ namespace U3xU4
             {
               int P12 = pv42.P1(), P22 = pv42.P2(), P32 = pv42.P3(), 
                   zeta2 = pv42.zeta(), SS2 = pv42.SS(), TT2 = pv42.TT();
-
-              // if (abs(SS1 - SS2) > SS_ || (SS1 + SS2) < SS_ ||
-              //     abs(TT1 - TT2) > TT_ || (TT1 + TT2) < TT_)
-              //   continue;
 
               const auto cgcU4 = wigU4SU2SU2db.get_U4SU2SU2(
                   P11, P21, P31, SS1, TT1, P12, P22, P32, SS2, TT2,
@@ -500,6 +640,7 @@ namespace U3xU4
                     int MMT2 = MMT() - MMT1;
                     if (abs(MMT2) > TT2) continue;
                     double cgcT = cgcs.get({TT1, TT2, TT, MMT1, MMT2, MMT()});
+                    if (std::fabs(cgcT) < 1e-15) continue;
                     
                     U3xU4::SingleShellTensor_phys 
                       t1_phys(t1, LL1, SS1, TT1, MMT1, JJ1, MMJ1, labels_);
@@ -519,6 +660,7 @@ namespace U3xU4
                       double cgcJ = cgcs.get({JJ1, JJ2, JJ(), MMJ1, MMJ2, MMJ()});
 
                       double cgcU2 = U9j * cgcJ * cgcT;
+                      if (std::fabs(cgcU2) < 1e-15) continue;
 
                       if (!got1)
                       {
@@ -531,8 +673,9 @@ namespace U3xU4
 
                       auto view2 = db.get_view(t2_phys);
 
-                      result.coeffs.ncols = n_multis;
-                      result.nops = view1->nops + view2->nops;
+                      builder.configure(
+                          static_cast<uint8_t>(n_multis),
+                          static_cast<uint8_t>(view1->nops + view2->nops));
 
                       for (size_t i = 0; i < view1->rows(); i++)
                       {
@@ -544,9 +687,7 @@ namespace U3xU4
 
                           for (size_t k = 0; k < n_multis; k++)
                           {
-                            std::array<size_t, 6> multi;
-                            multis.to_multi(k, multi);
-
+                            const auto& multi = multi_tbl[k];
                             auto alpha1 = multi[0];
                             auto alpha2 = multi[1];
                             auto rho = multi[2];
@@ -554,27 +695,27 @@ namespace U3xU4
                             auto kappa = multi[4];
                             auto zeta = multi[5];
 
+                            double acc = 0.0;
                             for (int k1 = 0; k1 < kappa1; k1++)
                               for (int k2 = 0; k2 < kappa2; k2++)
                                 for (int z1 = 0; z1 < zeta1; z1++)
                                   for (int z2 = 0; z2 < zeta2; z2++)
                                   {
-                                    scratch[k] +=
+                                    acc +=
                                       cgcU3(k1, k2, kappa, rho) *
                                       cgcU4(z1, z2, zeta, eta) *
                                       cgcU2 *
                                       c1[(alpha1 * kappa1 + k1) * zeta1 + z1] *
                                       c2[(alpha2 * kappa2 + k2) * zeta2 + z2];
                                   }
+                            scratch[k] = acc;
                           }
 
                           double s2 = 0.0;
                           for (double v : scratch) s2 += v * v;
                           if (s2 < 1e-24) continue;
 
-                          result.coeffs.push_row(scratch.data());
-                          result.append_ops_from(*view1, i);
-                          result.append_ops_from(*view2, j);
+                          builder.push_row(scratch.data(), *view1, i, *view2, j);
                         }
                       }
                     }
@@ -603,18 +744,20 @@ namespace U3xU4
       // Prepare for new multi-shell tensors
       U3xU4::SingleShellTensors Gammas_new = Gammas(); // create a copy
       Gammas_new.pop_back();
-      U3xU4::OmegaElements Omegas_new = Omegas(); // create a copy
+      U3xU4::OmegaElements Omegas_new(Omegas().begin(), Omegas().end());
       Omegas_new.pop_back();      
 
       int alphamax1 = 1;
       for (const auto& G : Gammas_new) alphamax1 *= G.rho0max() * G.eta0max();
       for (const auto& O : Omegas_new) alphamax1 *= O.rhomax() * O.etamax();
 
-      // Multiplicities
+      // Multiplicities (pre-decoded once outside the row loops)
       utils::NDIndex6 multis;
       multis.add_dimensions(alphamax1, alphamax2, T.rhomax(), 
                             T.etamax(), kappamax, zetamax);
       size_t n_multis = multis.cardinality();
+      std::vector<std::array<size_t, 6>> multi_tbl(n_multis);
+      for (size_t k = 0; k < n_multis; ++k) multis.to_multi(k, multi_tbl[k]);
 
       // Construct physical bases
       u3::physicalvectors pv3s1 = u3::physicalBasis(Omegas_new.back().u3()),
@@ -665,6 +808,7 @@ namespace U3xU4
                     int MMT2 = MMT() - MMT1;
                     if (abs(MMT2) > TT2) continue;
                     double cgcT = cgcs.get({TT1, TT2, TT, MMT1, MMT2, MMT()});
+                    if (std::fabs(cgcT) < 1e-15) continue;
 
                     U3xU4::MultiShellTensor_phys 
                       t1_phys(Gammas_new, Omegas_new, MMT1, JJ1, MMJ1, labels_);
@@ -682,6 +826,7 @@ namespace U3xU4
                                                 JJ1, JJ2, JJ()});
 
                       double cgcU2 = U9j * cgcJ * cgcT;
+                      if (std::fabs(cgcU2) < 1e-15) continue;
 
                       if (e1.empty())
                         e1 = t1_phys.expand(LL1, SS1, TT1, db);
@@ -689,11 +834,11 @@ namespace U3xU4
                       U3xU4::SingleShellTensor_phys 
                         t2_phys(t2, LL2, SS2, TT2, MMT2, JJ2, MMJ2, labels_);
 
-                      // std::cout << "Start expanding t2: " << t2_phys << std::endl;
                       auto view2 = db.get_view(t2_phys);
 
-                      result.coeffs.ncols = n_multis;
-                      result.nops = e1.nops + view2->nops;
+                      builder.configure(
+                          static_cast<uint8_t>(n_multis),
+                          static_cast<uint8_t>(e1.nops + view2->nops));
 
                       for (size_t i = 0; i < e1.rows(); i++)
                       {
@@ -705,9 +850,7 @@ namespace U3xU4
 
                           for (size_t k = 0; k < n_multis; k++)
                           {
-                            std::array<size_t, 6> multi;
-                            multis.to_multi(k, multi);
-
+                            const auto& multi = multi_tbl[k];
                             auto alpha1 = multi[0];
                             auto alpha2 = multi[1];
                             auto rho = multi[2];
@@ -715,28 +858,27 @@ namespace U3xU4
                             auto kappa = multi[4];
                             auto zeta = multi[5];
 
+                            double acc = 0.0;
                             for (int k1 = 0; k1 < kappa1; k1++)
                               for (int k2 = 0; k2 < kappa2; k2++)
                                 for (int z1 = 0; z1 < zeta1; z1++)
                                   for (int z2 = 0; z2 < zeta2; z2++)
                                   {
-                                    scratch[k] +=
+                                    acc +=
                                       cgcU3(k1, k2, kappa, rho) *
                                       cgcU4(z1, z2, zeta, eta) *
                                       cgcU2 *
                                       c1[(alpha1 * kappa1 + k1) * zeta1 + z1] *
                                       c2[(alpha2 * kappa2 + k2) * zeta2 + z2];
                                   }
-
+                            scratch[k] = acc;
                           }
 
                           double s2 = 0.0;
                           for (double v : scratch) s2 += v * v;
                           if (s2 < 1e-24) continue;
 
-                          result.coeffs.push_row(scratch.data());
-                          result.append_ops_from(e1, i);
-                          result.append_ops_from(*view2, j);
+                          builder.push_row(scratch.data(), e1, i, *view2, j);
                         }
                       }
                     }
@@ -749,7 +891,7 @@ namespace U3xU4
       }
     }
 
-    return result;
+    return builder.finish(&labels_);
   }
 
   // Get two-body strength directly during expand()
@@ -784,9 +926,18 @@ namespace U3xU4
     // Small per-tensor cache in front of mecache: absorbs the ~9x intra-tensor
     // quad reuse in L2/L3 instead of probing the 2.9GB global table (DRAM) each
     // time. thread_local so its buffer is reused across tensors; cleared per call
-    // so it only holds THIS tensor's quads.
+    // and released whenever sam::clear() bumps u9_cache_epoch().
     thread_local HO::TwBME_mscheme_cache_t local_cache;
-    local_cache.clear();
+    thread_local uint64_t local_cache_epoch = 0;
+    if (const uint64_t ep = U3xU4::u9_cache_epoch(); ep != local_cache_epoch)
+    {
+      HO::TwBME_mscheme_cache_t{}.swap(local_cache);
+      local_cache_epoch = ep;
+    }
+    else
+    {
+      local_cache.clear();
+    }
 
 #ifdef MEASURE_MSCHEME_REUSE
     HO::MSchemeReuseScope _reuse_scope;  // brackets this tensor's probes
@@ -1003,7 +1154,7 @@ namespace U3xU4
       // Prepare for new multi-shell tensors
       U3xU4::SingleShellTensors Gammas_new = Gammas(); // create a copy
       Gammas_new.pop_back();
-      U3xU4::OmegaElements Omegas_new = Omegas(); // create a copy
+      U3xU4::OmegaElements Omegas_new(Omegas().begin(), Omegas().end());
       Omegas_new.pop_back();      
 
       int alphamax1 = 1;
@@ -1187,9 +1338,18 @@ namespace U3xU4
     // Small per-tensor cache in front of mecache: absorbs the ~9x intra-tensor
     // quad reuse in L2/L3 instead of probing the 2.9GB global table (DRAM) each
     // time. thread_local so its buffer is reused across tensors; cleared per call
-    // so it only holds THIS tensor's quads.
+    // and released whenever sam::clear() bumps u9_cache_epoch().
     thread_local HO::TwBME_mscheme_cache_t local_cache;
-    local_cache.clear();
+    thread_local uint64_t local_cache_epoch = 0;
+    if (const uint64_t ep = U3xU4::u9_cache_epoch(); ep != local_cache_epoch)
+    {
+      HO::TwBME_mscheme_cache_t{}.swap(local_cache);
+      local_cache_epoch = ep;
+    }
+    else
+    {
+      local_cache.clear();
+    }
 
 #ifdef MEASURE_MSCHEME_REUSE
     HO::MSchemeReuseScope _reuse_scope;  // brackets this tensor's probes
@@ -1406,7 +1566,7 @@ namespace U3xU4
       // Prepare for new multi-shell tensors
       U3xU4::SingleShellTensors Gammas_new = Gammas(); // create a copy
       Gammas_new.pop_back();
-      U3xU4::OmegaElements Omegas_new = Omegas(); // create a copy
+      U3xU4::OmegaElements Omegas_new(Omegas().begin(), Omegas().end());
       Omegas_new.pop_back();      
 
       int alphamax1 = 1;

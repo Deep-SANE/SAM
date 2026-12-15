@@ -84,8 +84,10 @@ namespace U3xU4
       Expansion* append_or_get_ptr(const DecompKey& key, Expansion&& e);
     };
 
-    // Top-level cache: filename -> file.
-    boost::unordered_flat_map<std::string, std::unique_ptr<DecompFile>> cache_;
+    // Top-level cache: compact 32-byte structural POD key -> file.
+    boost::unordered_flat_map<SingleShellTensorKey,
+                              std::unique_ptr<DecompFile>,
+                              SingleShellTensorKeyHash> cache_;
     mutable std::shared_mutex cache_mutex_;
 
     // Memory bound (SAM_DECOMP_CACHE_CAP, bytes; 0 = uncapped) + LRU clock.
@@ -104,15 +106,18 @@ namespace U3xU4
     std::string          overflow_path_;
     std::ofstream        overflow_out_;               // append; flushed per write
     mutable std::mutex   overflow_mutex_;             // guards file + index
-    boost::unordered_flat_map<std::string,
-        boost::unordered_flat_map<uint64_t, long long>> overflow_index_; // file->qkey->offset
+    boost::unordered_flat_map<
+        SingleShellTensorKey,
+        boost::unordered_flat_map<uint64_t, long long>,
+        SingleShellTensorKeyHash> overflow_index_; // sk -> qkey -> offset
 
-    std::unique_ptr<Expansion> load_overflow(const std::string& file,
+    std::unique_ptr<Expansion> load_overflow(const SingleShellTensorKey& sk,
                                              const DecompKey& key);
-    void store_overflow(const std::string& file, const DecompKey& key,
+    void store_overflow(const SingleShellTensorKey& sk, const DecompKey& key,
                         const Expansion& e);
 
-    DecompFile& getFile(const std::string& file);
+    DecompFile& getFile(const SingleShellTensorKey& sk,
+                        const U3xU4::SingleShellTensor& t);
 
     // Per-tensor file name, built from the structural quantum numbers (same
     // scheme as SingleShellTensor::readBinary, plus a format-version tag).

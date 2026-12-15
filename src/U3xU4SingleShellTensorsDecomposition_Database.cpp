@@ -4,6 +4,7 @@
 // other expansion settings at the top of TwoBodyOperatorJT_expand.cpp.
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +23,8 @@
 
 #if defined(__GLIBC__)
 #include <malloc.h>   // malloc_trim: return evicted pages to the OS
+#elif defined(__APPLE__)
+#include <malloc/malloc.h> // malloc_zone_pressure_relief
 #endif
 
 namespace U3xU4
@@ -70,6 +73,65 @@ namespace U3xU4
   }
 
   //=========================================================================
+  // Streamed v2 binary I/O for packed op_index (preserves byte-identical
+  // FORMAT_VERSION = 2 on-disk layout: separate op_index + op_is_ad arrays).
+  //=========================================================================
+  template <typename Vec>
+  static void write_packed_ops_v2(std::ostream& s, const Vec& packed)
+  {
+    constexpr std::size_t kChunk = 32768;
+    const std::size_t total = packed.size();
+    if (total == 0) return;
+
+    std::array<uint16_t, kChunk> idx_buf;
+    for (std::size_t off = 0; off < total && s; off += kChunk)
+    {
+      const std::size_t n = std::min(kChunk, total - off);
+      for (std::size_t i = 0; i < n; ++i)
+        idx_buf[i] = static_cast<uint16_t>(packed[off + i] & Expansion::kIdxMask);
+      s.write(reinterpret_cast<const char*>(idx_buf.data()),
+              static_cast<std::streamsize>(n * sizeof(uint16_t)));
+    }
+
+    std::array<uint8_t, kChunk> ad_buf;
+    for (std::size_t off = 0; off < total && s; off += kChunk)
+    {
+      const std::size_t n = std::min(kChunk, total - off);
+      for (std::size_t i = 0; i < n; ++i)
+        ad_buf[i] = (packed[off + i] & Expansion::kAdBit) ? 1 : 0;
+      s.write(reinterpret_cast<const char*>(ad_buf.data()),
+              static_cast<std::streamsize>(n * sizeof(uint8_t)));
+    }
+  }
+
+  template <typename Vec>
+  static bool read_packed_ops_v2(std::istream& s, Vec& packed,
+                                 std::size_t total)
+  {
+    packed.resize(total);
+    if (total == 0) return bool(s);
+
+    s.read(reinterpret_cast<char*>(packed.data()),
+           static_cast<std::streamsize>(total * sizeof(uint16_t)));
+    if (!s) return false;
+
+    constexpr std::size_t kChunk = 32768;
+    std::array<uint8_t, kChunk> ad_buf;
+    for (std::size_t off = 0; off < total; off += kChunk)
+    {
+      const std::size_t n = std::min(kChunk, total - off);
+      s.read(reinterpret_cast<char*>(ad_buf.data()),
+             static_cast<std::streamsize>(n * sizeof(uint8_t)));
+      if (!s) return false;
+      for (std::size_t i = 0; i < n; ++i)
+      {
+        if (ad_buf[i]) packed[off + i] |= Expansion::kAdBit;
+      }
+    }
+    return true;
+  }
+
+  //=========================================================================
   // Binary record I/O (one Expansion per key; terminated by EOF). nrows is
   // written so the flat vectors can be sized on read; the runtime labels
   // pointer is not serialized.
@@ -82,20 +144,21 @@ namespace U3xU4
     utils::writeBinary(s, nrows);
     utils::writeBinary(s, e.coeffs.ncols);
     utils::writeBinary(s, e.nops);
-    utils::writeBinary(s, e.coeffs.data);
-    utils::writeBinary(s, e.op_index);
-    utils::writeBinary(s, e.op_is_ad);
+    if (!e.coeffs.data.empty())
+      s.write(reinterpret_cast<const char*>(e.coeffs.data.data()),
+              static_cast<std::streamsize>(e.coeffs.data.size() * sizeof(double)));
+    write_packed_ops_v2(s, e.op_index);
   }
 
   //=========================================================================
   // DecompFile
   //=========================================================================
-  // In-memory payload size of one Expansion -- the unit the memory cap counts.
+  // In-memory allocation size of one Expansion -- counts vector capacity()
+  // so evict_to_cap() tracks real RSS rather than undercounting slack.
   static std::size_t expansion_bytes(const Expansion& e)
   {
-    return e.coeffs.data.size() * sizeof(double)
-         + e.op_index.size()   * sizeof(std::uint16_t)
-         + e.op_is_ad.size()   * sizeof(std::uint8_t);
+    return e.coeffs.data.capacity() * sizeof(double)
+         + e.op_index.capacity()    * sizeof(std::uint16_t);
   }
 
   // Field-only (no qkey) Expansion I/O for the overflow store: the offset index
@@ -107,9 +170,10 @@ namespace U3xU4
     utils::writeBinary(s, nrows);
     utils::writeBinary(s, e.coeffs.ncols);
     utils::writeBinary(s, e.nops);
-    utils::writeBinary(s, e.coeffs.data);
-    utils::writeBinary(s, e.op_index);
-    utils::writeBinary(s, e.op_is_ad);
+    if (!e.coeffs.data.empty())
+      s.write(reinterpret_cast<const char*>(e.coeffs.data.data()),
+              static_cast<std::streamsize>(e.coeffs.data.size() * sizeof(double)));
+    write_packed_ops_v2(s, e.op_index);
   }
 
   static bool read_expansion_fields(std::istream& s, Expansion& e)
@@ -119,13 +183,14 @@ namespace U3xU4
     utils::readBinary(s, e.coeffs.ncols);
     utils::readBinary(s, e.nops);
     if (!s) return false;
-    e.coeffs.data.resize(nrows * e.coeffs.ncols);
-    e.op_index.resize(nrows * e.nops);
-    e.op_is_ad.resize(nrows * e.nops);
-    utils::readBinary(s, e.coeffs.data);
-    utils::readBinary(s, e.op_index);
-    utils::readBinary(s, e.op_is_ad);
-    return bool(s);
+    const std::size_t ncoeff = static_cast<std::size_t>(nrows) * e.coeffs.ncols;
+    const std::size_t nops_total = static_cast<std::size_t>(nrows) * e.nops;
+    e.coeffs.data.resize(ncoeff);
+    if (ncoeff > 0)
+      s.read(reinterpret_cast<char*>(e.coeffs.data.data()),
+             static_cast<std::streamsize>(ncoeff * sizeof(double)));
+    if (!s) return false;
+    return read_packed_ops_v2(s, e.op_index, nops_total);
   }
 
   SSTDecomp_phys_db::DecompFile::DecompFile(const std::string& path_)
@@ -145,19 +210,7 @@ namespace U3xU4
       if (!file) break; // clean EOF
 
       auto e = std::make_unique<Expansion>();
-      uint64_t nrows;
-      utils::readBinary(file, nrows);
-      utils::readBinary(file, e->coeffs.ncols);
-      utils::readBinary(file, e->nops);
-
-      e->coeffs.data.resize(nrows * e->coeffs.ncols);
-      e->op_index.resize(nrows * e->nops);
-      e->op_is_ad.resize(nrows * e->nops);
-      utils::readBinary(file, e->coeffs.data);
-      utils::readBinary(file, e->op_index);
-      utils::readBinary(file, e->op_is_ad);
-
-      if (!file) break; // truncated / corrupt -> stop loading
+      if (!read_expansion_fields(file, *e)) break; // truncated / corrupt
 
       bytes += expansion_bytes(*e);
       records.emplace(DecompKey(qkey), std::move(e));
@@ -184,8 +237,10 @@ namespace U3xU4
   SSTDecomp_phys_db::DecompFile::append_or_get_ptr(const DecompKey& key,
                                                    Expansion&& e)
   {
-    std::lock_guard lock(file_mutex_);
+    // Release vector growth slack before pinning the Expansion in the cache.
+    e.shrink_to_fit();
     const std::size_t nb = expansion_bytes(e); // before the move
+    std::lock_guard lock(file_mutex_);
     auto [it, inserted] =
         records.emplace(key, std::make_unique<Expansion>(std::move(e)));
     if (inserted) bytes += nb;
@@ -196,13 +251,14 @@ namespace U3xU4
   // getFile: top-level cache with shared/exclusive locking (as RME_db).
   //=========================================================================
   SSTDecomp_phys_db::DecompFile&
-  SSTDecomp_phys_db::getFile(const std::string& file)
+  SSTDecomp_phys_db::getFile(const SingleShellTensorKey& sk,
+                             const U3xU4::SingleShellTensor& t)
   {
     const std::size_t stamp =
         access_clock_.fetch_add(1, std::memory_order_relaxed);
     {
       std::shared_lock lock(cache_mutex_);
-      auto it = cache_.find(file);
+      auto it = cache_.find(sk);
       if (it != cache_.end())
       {
         it->second->last_access.store(stamp, std::memory_order_relaxed);
@@ -211,11 +267,11 @@ namespace U3xU4
       }
     }
 
-    auto path = dir + "/" + file;
+    auto path = dir + "/" + filename(t);
     auto new_file = std::make_unique<DecompFile>(path);
 
     std::unique_lock lock(cache_mutex_);
-    auto it = cache_.find(file);
+    auto it = cache_.find(sk);
     if (it != cache_.end())
     {
       it->second->last_access.store(stamp, std::memory_order_relaxed);
@@ -225,7 +281,7 @@ namespace U3xU4
 
     new_file->last_access.store(stamp, std::memory_order_relaxed);
     new_file->refs.fetch_add(1, std::memory_order_relaxed);
-    auto [it_inserted, inserted] = cache_.emplace(file, std::move(new_file));
+    auto [it_inserted, inserted] = cache_.emplace(sk, std::move(new_file));
     return *(it_inserted->second);
   }
 
@@ -238,13 +294,13 @@ namespace U3xU4
   // only the offset lives in memory. Reads use a fresh ifstream (the writer is an
   // append-only ofstream, flushed per write) so read/write never share a stream.
   //=========================================================================
-  void SSTDecomp_phys_db::store_overflow(const std::string& file,
+  void SSTDecomp_phys_db::store_overflow(const SingleShellTensorKey& sk,
                                          const DecompKey& key,
                                          const Expansion& e)
   {
     std::lock_guard lock(overflow_mutex_);
     if (!overflow_out_) return;
-    auto& slot = overflow_index_[file];
+    auto& slot = overflow_index_[sk];
     if (slot.find(key.qkey) != slot.end()) return; // already stored (race dup)
 
     const long long off = static_cast<long long>(overflow_out_.tellp());
@@ -254,10 +310,11 @@ namespace U3xU4
   }
 
   std::unique_ptr<Expansion>
-  SSTDecomp_phys_db::load_overflow(const std::string& file, const DecompKey& key)
+  SSTDecomp_phys_db::load_overflow(const SingleShellTensorKey& sk,
+                                   const DecompKey& key)
   {
     std::lock_guard lock(overflow_mutex_);
-    auto fit = overflow_index_.find(file);
+    auto fit = overflow_index_.find(sk);
     if (fit == overflow_index_.end()) return nullptr;
     auto kit = fit->second.find(key.qkey);
     if (kit == fit->second.end()) return nullptr;
@@ -291,39 +348,11 @@ namespace U3xU4
     }
   } // namespace
 
+  // LAZY: delegate to the lazy constructor so default-constructing the database
+  // never eagerly preloads tens of GB of decomp_phys/*.bin files into RAM.
   SSTDecomp_phys_db::SSTDecomp_phys_db()
-  {
-    dir = decomp_dir();
-    std::filesystem::create_directories(dir);
-
-#ifdef USE_MPI
-    int mpi_rank = 0;
-    MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
-    if (mpi_rank == 0)
-      std::cerr << "Start loading tensor-decomposition files" << std::endl;
-#else
-    std::cout << "Start loading tensor-decomposition files" << std::endl;
-#endif
-
-    for (const auto& entry : std::filesystem::directory_iterator(dir))
-    {
-      if (entry.path().extension() != ".bin") continue;
-
-      std::string fn = entry.path().filename().string();
-      if (fn.empty() || fn[0] != 'n') continue;
-
-      cache_.emplace(fn, std::make_unique<DecompFile>(entry.path().string()));
-    }
-
-#ifdef USE_MPI
-    if (mpi_rank == 0)
-      std::cerr << "Finish loading tensor-decomposition files" << std::endl;
-#else
-    std::cout << "Finish loading tensor-decomposition files" << std::endl;
-#endif
-
-    cache_.reserve(cache_.size() + 16);
-  }
+    : SSTDecomp_phys_db(0)
+  { }
 
   // LAZY: do NOT preload the whole decomp_phys folder. The old body pulled EVERY
   // file (<= maxShell) into RAM on EVERY rank -- replicated across all ranks on a
@@ -407,19 +436,28 @@ namespace U3xU4
     // Evict least-REUSED first (low refs), tie-break least-recently-used. The
     // giant high-shell decomps are touched ~once so they go first; the small
     // low-shell ones reused throughout the run stay resident.
-    std::vector<std::tuple<std::size_t, std::size_t, std::string>> order;
+    std::vector<std::tuple<std::size_t, std::size_t, SingleShellTensorKey>>
+        order;
     order.reserve(cache_.size());
-    for (const auto& [fn, df] : cache_)
+    for (const auto& [sk, df] : cache_)
       order.emplace_back(df->refs.load(std::memory_order_relaxed),
-                         df->last_access.load(std::memory_order_relaxed), fn);
-    std::sort(order.begin(), order.end());
+                         df->last_access.load(std::memory_order_relaxed), sk);
+    std::sort(order.begin(), order.end(),
+              [](const auto& a, const auto& b)
+              {
+                if (std::get<0>(a) != std::get<0>(b))
+                  return std::get<0>(a) < std::get<0>(b);
+                if (std::get<1>(a) != std::get<1>(b))
+                  return std::get<1>(a) < std::get<1>(b);
+                return std::get<2>(a).w < std::get<2>(b).w;
+              });
 
     std::size_t freed = 0;
     for (const auto& entry : order)
     {
       if (total <= cache_cap_) break;
-      const std::string& fn = std::get<2>(entry);
-      auto it = cache_.find(fn);
+      const SingleShellTensorKey& sk = std::get<2>(entry);
+      auto it = cache_.find(sk);
       if (it == cache_.end()) continue;
       const std::size_t b = it->second->bytes;
       total -= b;
@@ -433,6 +471,8 @@ namespace U3xU4
     // evict/grow churn and OOMs the node even though the cache is bounded. Safe
     // here: caller (chunk-boundary omp single) has all other threads parked.
     if (freed > 0) malloc_trim(0);
+#elif defined(__APPLE__)
+    if (freed > 0) malloc_zone_pressure_relief(nullptr, 0);
 #endif
     return freed;
   }
@@ -565,7 +605,7 @@ namespace U3xU4
               << std::endl;
 #endif
 
-    cache_.clear();
+    decltype(cache_){}.swap(cache_);
 
     // Drop the per-rank overflow scratch file (within-run only; not persisted).
     if (overflow_on_)
@@ -573,9 +613,15 @@ namespace U3xU4
       std::lock_guard lock(overflow_mutex_);
       overflow_out_.close();
       std::remove(overflow_path_.c_str());
-      overflow_index_.clear();
+      decltype(overflow_index_){}.swap(overflow_index_);
       overflow_on_ = false;
     }
+
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#elif defined(__APPLE__)
+    malloc_zone_pressure_relief(nullptr, 0);
+#endif
   }
 
   //=========================================================================
@@ -622,13 +668,14 @@ namespace U3xU4
     if (t.num_ads() + t.num_ats() == 4)
     {
       auto e = std::make_unique<Expansion>(t.expand());
+      e->shrink_to_fit();
       e->labels = &t.labels();
       return ExpansionRef(std::move(e));
     }
 
-    std::string file = filename(t);
+    const SingleShellTensorKey sk = t.structural_key();
     DecompKey key(t.LL(), t.SS(), t.TT(), t.MMT(), t.JJ(), t.MMJ());
-    auto& df = getFile(file);
+    auto& df = getFile(sk, t);
 
     // Hit: borrow the stable cached Expansion directly (zero copy).
     if (Expansion* e = df.get_ptr(key, t.labels()))
@@ -638,7 +685,7 @@ namespace U3xU4
     // they were written to disk instead of discarded, so reload by seek rather
     // than recompute. Owned (a private copy; not a stable cache pointer).
     if (overflow_on_)
-      if (auto e = load_overflow(file, key))
+      if (auto e = load_overflow(sk, key))
       {
         e->labels = &t.labels();
         return ExpansionRef(std::move(e));
@@ -651,11 +698,12 @@ namespace U3xU4
     // Otherwise insert and borrow the stable pointer (a duplicate compute on a
     // race is harmless -- append_or_get_ptr keeps the first entry).
     Expansion ex = t.expand();
+    ex.shrink_to_fit();
     if (nocache_bytes_ && expansion_bytes(ex) > nocache_bytes_)
     {
       // Persist to the overflow store (if on) so a re-reference reloads it
       // instead of recomputing this expensive expand().
-      if (overflow_on_) store_overflow(file, key, ex);
+      if (overflow_on_) store_overflow(sk, key, ex);
       auto owned = std::make_unique<Expansion>(std::move(ex));
       owned->labels = &t.labels();
       return ExpansionRef(std::move(owned));
