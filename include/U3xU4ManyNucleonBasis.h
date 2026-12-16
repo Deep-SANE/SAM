@@ -854,6 +854,11 @@ namespace U3xU4
   class IrrepUnifier
   {
     ManyNucleonBasis::Irrep o1_, o2_;
+    uint32_t cur_run_id_ = std::numeric_limits<uint32_t>::max();
+    uint32_t cur_bra_id_ = std::numeric_limits<uint32_t>::max();
+    bool same_shells_ = false;
+    bool o1_exact_ = false;
+    bool o2_exact_ = false;
 
   public:
     /**
@@ -869,6 +874,35 @@ namespace U3xU4
      */
     std::tuple<const ManyNucleonBasis::Irrep&, const ManyNucleonBasis::Irrep&>
     unify(const ManyNucleonBasis::Irrep& i1, const ManyNucleonBasis::Irrep& i2);
+
+    /**
+     * Gamma-run-aware unification for hot assembly loops where every pair
+     * sharing `run_id` has identical (i1.gamma, i2.gamma):
+     *   - builds the merged shell layout (o1_.gamma, o2_.gamma) once per run;
+     *   - rebuilds o1_.omega only when `bra_id` changes;
+     *   - returns `i1` / `i2` directly (zero copy) whenever a side needs no
+     *     vacuum-shell padding.
+     * Both `i1` and `i2` must be lvalues outliving the returned references.
+     */
+    std::tuple<const ManyNucleonBasis::Irrep&, const ManyNucleonBasis::Irrep&>
+    unify_in_run(const ManyNucleonBasis::Irrep& i1,
+                 const ManyNucleonBasis::Irrep& i2,
+                 uint32_t run_id, uint32_t bra_id);
+
+    std::tuple<const ManyNucleonBasis::Irrep&, const ManyNucleonBasis::Irrep&>
+    unify_in_run(const ManyNucleonBasis::Irrep&&,
+                 const ManyNucleonBasis::Irrep&,
+                 uint32_t, uint32_t) = delete;
+    std::tuple<const ManyNucleonBasis::Irrep&, const ManyNucleonBasis::Irrep&>
+    unify_in_run(const ManyNucleonBasis::Irrep&,
+                 const ManyNucleonBasis::Irrep&&,
+                 uint32_t, uint32_t) = delete;
+
+    void invalidate_run() noexcept
+    {
+      cur_run_id_ = std::numeric_limits<uint32_t>::max();
+      cur_bra_id_ = std::numeric_limits<uint32_t>::max();
+    }
 
     /**
      * Pads an irrep to all shells 0, ..., n_shells - 1.

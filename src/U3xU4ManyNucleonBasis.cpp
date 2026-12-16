@@ -1322,8 +1322,9 @@ namespace U3xU4
   IrrepUnifier::unify(const ManyNucleonBasis::Irrep& i1,
                       const ManyNucleonBasis::Irrep& i2)
   {
-    // (1) setup:
+    invalidate_run();
 
+    // (1) setup:
     auto& o1 = o1_;
     auto& o2 = o2_;
 
@@ -1334,7 +1335,6 @@ namespace U3xU4
     o2.omega.clear();
 
     // (2) unify gamma elements:
-
     assert(i1.gamma.size() > 0);
     assert(i2.gamma.size() > 0);
 
@@ -1387,7 +1387,6 @@ namespace U3xU4
       assert(o1.gamma[i].shell() == o2.gamma[i].shell());
 
     // (3) reconstruct omega elements for bra and ket:
-
     reconstruct_omegas(i1, o1);
     reconstruct_omegas(i2, o2);
 
@@ -1395,8 +1394,90 @@ namespace U3xU4
     assert(o1.omega.size() == o2.omega.size());
 
     // (4) return result:
-
     return std::tie(std::as_const(o1_), std::as_const(o2_));
+  }
+
+  std::tuple<const ManyNucleonBasis::Irrep&, const ManyNucleonBasis::Irrep&>
+  IrrepUnifier::unify_in_run(const ManyNucleonBasis::Irrep& i1,
+                             const ManyNucleonBasis::Irrep& i2,
+                             uint32_t run_id, uint32_t bra_id)
+  {
+    if (run_id != cur_run_id_)
+    {
+      cur_run_id_ = run_id;
+      cur_bra_id_ = std::numeric_limits<uint32_t>::max();
+
+      const size_t n1 = i1.gamma.size();
+      const size_t n2 = i2.gamma.size();
+      bool same = (n1 == n2);
+      if (same)
+      {
+        for (size_t k = 0; k < n1; ++k)
+        {
+          if (i1.gamma[k].shell() != i2.gamma[k].shell())
+          {
+            same = false;
+            break;
+          }
+        }
+      }
+      same_shells_ = same;
+      if (same)
+      {
+        o1_exact_ = true;
+        o2_exact_ = true;
+        return std::tie(i1, i2);
+      }
+
+      o1_.gamma.clear();
+      o2_.gamma.clear();
+      size_t g1 = 0, g2 = 0;
+      while (g1 < n1 || g2 < n2)
+      {
+        if (g1 < n1 && g2 < n2)
+        {
+          if (i1.gamma[g1].shell() == i2.gamma[g2].shell())
+          {
+            o1_.gamma.push_back(i1.gamma[g1++]);
+            o2_.gamma.push_back(i2.gamma[g2++]);
+          }
+          else if (i1.gamma[g1].shell() < i2.gamma[g2].shell())
+          {
+            o2_.gamma.emplace_back(i1.gamma[g1].shell(), 1, u3::irrep{}, u4::irrep{});
+            o1_.gamma.push_back(i1.gamma[g1++]);
+          }
+          else
+          {
+            o1_.gamma.emplace_back(i2.gamma[g2].shell(), 1, u3::irrep{}, u4::irrep{});
+            o2_.gamma.push_back(i2.gamma[g2++]);
+          }
+        }
+        else if (g1 < n1)
+        {
+          o2_.gamma.emplace_back(i1.gamma[g1].shell(), 1, u3::irrep{}, u4::irrep{});
+          o1_.gamma.push_back(i1.gamma[g1++]);
+        }
+        else
+        {
+          o1_.gamma.emplace_back(i2.gamma[g2].shell(), 1, u3::irrep{}, u4::irrep{});
+          o2_.gamma.push_back(i2.gamma[g2++]);
+        }
+      }
+      o1_exact_ = (o1_.gamma.size() == n1);
+      o2_exact_ = (o2_.gamma.size() == n2);
+    }
+
+    if (same_shells_) return std::tie(i1, i2);
+
+    if (!o1_exact_ && bra_id != cur_bra_id_)
+    {
+      reconstruct_omegas(i1, o1_);
+      cur_bra_id_ = bra_id;
+    }
+    if (!o2_exact_) reconstruct_omegas(i2, o2_);
+
+    return std::tie(o1_exact_ ? i1 : std::as_const(o1_),
+                    o2_exact_ ? i2 : std::as_const(o2_));
   }
 
   ManyNucleonBasis::Irrep IrrepUnifier::pad(const ManyNucleonBasis::Irrep& irr,
@@ -1462,6 +1543,11 @@ namespace U3xU4
   void IrrepUnifier::reconstruct_omegas(const ManyNucleonBasis::Irrep& in,
                                         ManyNucleonBasis::Irrep& out)
   {
+    if (in.gamma.size() == out.gamma.size())
+    {
+      out.omega = in.omega;
+      return;
+    }
     out.omega.clear();
 
     size_t om = 0;

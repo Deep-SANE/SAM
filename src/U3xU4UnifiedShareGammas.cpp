@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -31,6 +32,12 @@ namespace U3xU4
     {
       return a.su3() == b.su3() &&
              a.P1() == b.P1() && a.P2() == b.P2() && a.P3() == b.P3();
+    }
+
+    inline bool same_om5(const uint8_t a[5], const uint8_t b[5]) noexcept
+    {
+      return a[0] == b[0] && a[1] == b[1] &&
+             a[2] == b[2] && a[3] == b[3] && a[4] == b[4];
     }
 
     // Uncoupling phase directly from a zero-copy UnifiedShareGammas view.
@@ -306,6 +313,431 @@ namespace U3xU4
       return !u.surviving_omega_idx.empty();
     }
 
+    template <class GetOmega>
+    bool unify_live_impl(UnifiedShareGammas& u,
+                         const SingleShellTensors& Gamma,
+                         std::span<const LiveBranch> live_branches,
+                         GetOmega&& get_omega,
+                         const ManyNucleonBasis::Irrep& bra,
+                         const ManyNucleonBasis::Irrep& ket,
+                         bool first_shell_checked,
+                         uint32_t shell_mask,
+                         const uint8_t* g0_irrep,
+                         const uint8_t* ubra_shells)
+    {
+      const auto& b_gamma = bra.gamma;
+      const auto& b_omega = bra.omega;
+      const auto& k_omega = ket.omega;
+
+      const size_t ns = b_gamma.size();
+      const size_t n_live = live_branches.size();
+
+      u.n_shells = ns;
+      u.branches_sorted = true;
+      u.surviving_omega_idx.clear();
+      u.active_branches.clear();
+      u.rho_acbd.clear();
+      u.eta_acbd.clear();
+
+      if (n_live == 0 || ns == 0) return false;
+
+      const bool use_mask = (shell_mask != 0 && ubra_shells != nullptr);
+      const size_t ng = use_mask
+          ? static_cast<size_t>(std::popcount(shell_mask))
+          : Gamma.size();
+      if (ng == 0 || ng > ns) return false;
+
+      const size_t n_omega = b_omega.size(); // ns - 1
+      if (u.gamma_idx.size() < ns) u.gamma_idx.resize(ns);
+      if (u.active_prefix.size() < ns) u.active_prefix.resize(ns);
+      int16_t* const gi = u.gamma_idx.data();
+      uint16_t* const ap = u.active_prefix.data();
+
+      size_t first_active = ns;
+      size_t first_dep_i = n_omega;
+      size_t i_Gamma = 0;
+
+      // Pass 1: match ascending shells using precomputed shell_mask + ubra_shells
+      // (zero reads of tensor.Gammas() in the hot path).
+      if (use_mask)
+      {
+        for (size_t s = 0; s < ns; ++s)
+        {
+          const uint8_t sh = ubra_shells[s];
+          if (sh < 32 && ((shell_mask >> sh) & 1u))
+          {
+            if (first_active == ns) first_active = s;
+            gi[s] = static_cast<int16_t>(i_Gamma);
+            ++i_Gamma;
+            if (i_Gamma == 2 && s > 0) first_dep_i = s - 1;
+          }
+          else
+          {
+            gi[s] = -1;
+          }
+          ap[s] = static_cast<uint16_t>(i_Gamma);
+        }
+      }
+      else
+      {
+        for (size_t s = 0; s < ns; ++s)
+        {
+          const int shell = b_gamma[s].shell();
+          if (i_Gamma < ng && Gamma[i_Gamma].shell() == shell)
+          {
+            if (first_active == ns) first_active = s;
+            gi[s] = static_cast<int16_t>(i_Gamma);
+            ++i_Gamma;
+            if (i_Gamma == 2 && s > 0) first_dep_i = s - 1;
+          }
+          else
+          {
+            gi[s] = -1;
+          }
+          ap[s] = static_cast<uint16_t>(i_Gamma);
+        }
+      }
+
+      u.first_active = first_active;
+      u.first_dep_i = first_dep_i;
+      const size_t dep_stride = n_omega - first_dep_i;
+      u.dep_stride = dep_stride;
+
+      if (n_omega == 0)
+      {
+        u.surviving_omega_idx.resize(n_live);
+        u.active_branches.resize(n_live);
+        for (uint32_t k = 0; k < n_live; ++k)
+        {
+          u.surviving_omega_idx[k] = live_branches[k].orig_idx;
+          u.active_branches[k] = {k, live_branches[k].handle};
+        }
+        return true;
+      }
+
+      // Pass 3: branch-free split into leading c == 0 steps [0, first_c1_i)
+      // and c == 1 steps [first_c1_i, first_dep_i).
+      if (u.base_rho_acbd.size() < n_omega) u.base_rho_acbd.resize(n_omega);
+      if (u.base_eta_acbd.size() < n_omega) u.base_eta_acbd.resize(n_omega);
+      uint16_t* const base_rho = u.base_rho_acbd.data();
+      uint16_t* const base_eta = u.base_eta_acbd.data();
+
+      const size_t first_c1_i = (first_active > 0) ? (first_active - 1) : 0;
+      if (first_shell_checked)
+      {
+        for (size_t i = 0; i < first_c1_i; ++i)
+        {
+          base_rho[i] = 1;
+          base_eta[i] = 1;
+        }
+      }
+      else
+      {
+        for (size_t i = 0; i < first_c1_i; ++i)
+        {
+          if (!same_su3_su4(k_omega[i].u3u4(), b_omega[i].u3u4()))
+            return false;
+          base_rho[i] = 1;
+          base_eta[i] = 1;
+        }
+      }
+
+      const size_t c1_check_end = std::min(first_dep_i, n_omega - 1);
+      if (first_c1_i < c1_check_end)
+      {
+        const int g0_lam = g0_irrep ? static_cast<int>(g0_irrep[0]) : Gamma[0].u3().lam();
+        const int g0_mu  = g0_irrep ? static_cast<int>(g0_irrep[1]) : Gamma[0].u3().mu();
+        const u4::irrep g0_u4 = g0_irrep
+            ? u4::irrep(static_cast<utils::UInt8>(g0_irrep[2]),
+                        static_cast<utils::UInt8>(g0_irrep[3]),
+                        static_cast<utils::UInt8>(g0_irrep[4]))
+            : Gamma[0].u4();
+        for (size_t i = first_c1_i; i < c1_check_end; ++i)
+        {
+          const int rho = su3::Rho(k_omega[i].u3().lam(), k_omega[i].u3().mu(),
+                                   g0_lam, g0_mu,
+                                   b_omega[i].u3().lam(), b_omega[i].u3().mu());
+          if (rho == 0) return false;
+          const int eta = u4::Eta(k_omega[i].u4(), g0_u4, b_omega[i].u4());
+          if (eta == 0) return false;
+          base_rho[i] = static_cast<uint16_t>(rho);
+          base_eta[i] = static_cast<uint16_t>(eta);
+        }
+      }
+
+      // Single active shell (ng == 1): final step i == n_omega - 1 uses the
+      // pre-validated terminal (rhomax, etamax) from live_branches[0].
+      if (dep_stride == 0)
+      {
+        base_rho[n_omega - 1] = live_branches[0].rhomax;
+        base_eta[n_omega - 1] = live_branches[0].etamax;
+        u.surviving_omega_idx.resize(n_live);
+        u.active_branches.resize(n_live);
+        for (uint32_t k = 0; k < n_live; ++k)
+        {
+          u.surviving_omega_idx[k] = live_branches[k].orig_idx;
+          u.active_branches[k] = {k, live_branches[k].handle};
+        }
+        return true;
+      }
+
+      // Fast path (dep_stride == 1): the only Omega-dependent step is the
+      // terminal shell i == n_omega - 1, already pre-validated in live_branches.
+      if (dep_stride == 1)
+      {
+        u.surviving_omega_idx.resize(n_live);
+        u.active_branches.resize(n_live);
+        u.rho_acbd.resize(n_live);
+        u.eta_acbd.resize(n_live);
+        uint32_t* const s_dst = u.surviving_omega_idx.data();
+        ActiveBranch* const a_dst = u.active_branches.data();
+        uint16_t* const r_dst = u.rho_acbd.data();
+        uint16_t* const e_dst = u.eta_acbd.data();
+        for (uint32_t k = 0; k < n_live; ++k)
+        {
+          const auto& lb = live_branches[k];
+          s_dst[k] = lb.orig_idx;
+          a_dst[k] = {k, lb.handle};
+          r_dst[k] = lb.rhomax;
+          e_dst[k] = lb.etamax;
+        }
+        return true;
+      }
+
+      const bool inline_om = (live_branches[0].n_om <= 3);
+      const bool can_skip = (n_live <= 65535);
+
+      // Fast path (dep_stride == 2): exactly ONE intermediate step
+      // i == first_dep_i with m == ap[first_dep_i + 1] - 2 == 0.
+      // Because live_branches[k..skip[0]) all share identical om[0], evaluate
+      // Rho/Eta ONCE per om[0] group and either skip or bulk-emit the group.
+      if (dep_stride == 2 && inline_om && can_skip)
+      {
+        const int k_lam = k_omega[first_dep_i].u3().lam();
+        const int k_mu  = k_omega[first_dep_i].u3().mu();
+        const int b_lam = b_omega[first_dep_i].u3().lam();
+        const int b_mu  = b_omega[first_dep_i].u3().mu();
+        const u4::irrep& k_u4 = k_omega[first_dep_i].u4();
+        const u4::irrep& b_u4 = b_omega[first_dep_i].u4();
+
+        for (size_t k = 0; k < n_live; )
+        {
+          const auto& lb = live_branches[k];
+          const size_t next_k = lb.skip[0];
+          const uint8_t* const o0 = lb.om[0];
+          const int rho = su3::Rho(k_lam, k_mu, o0[0], o0[1], b_lam, b_mu);
+          if (rho != 0)
+          {
+            const u4::irrep o4(static_cast<utils::UInt8>(o0[2]),
+                               static_cast<utils::UInt8>(o0[3]),
+                               static_cast<utils::UInt8>(o0[4]));
+            const int eta = u4::Eta(k_u4, o4, b_u4);
+            if (eta != 0)
+            {
+              const uint16_t rho16 = static_cast<uint16_t>(rho);
+              const uint16_t eta16 = static_cast<uint16_t>(eta);
+              const size_t cnt = next_k - k;
+              const uint32_t pos0 =
+                  static_cast<uint32_t>(u.surviving_omega_idx.size());
+              const size_t old_sz = u.rho_acbd.size();
+              u.surviving_omega_idx.resize(pos0 + cnt);
+              u.active_branches.resize(pos0 + cnt);
+              u.rho_acbd.resize(old_sz + 2 * cnt);
+              u.eta_acbd.resize(old_sz + 2 * cnt);
+              uint32_t* const s_dst = u.surviving_omega_idx.data() + pos0;
+              ActiveBranch* const a_dst = u.active_branches.data() + pos0;
+              uint16_t* const r_dst = u.rho_acbd.data() + old_sz;
+              uint16_t* const e_dst = u.eta_acbd.data() + old_sz;
+              for (size_t j = 0; j < cnt; ++j)
+              {
+                const auto& lbj = live_branches[k + j];
+                s_dst[j] = lbj.orig_idx;
+                a_dst[j] = {pos0 + static_cast<uint32_t>(j), lbj.handle};
+                r_dst[2 * j]     = rho16;
+                r_dst[2 * j + 1] = lbj.rhomax;
+                e_dst[2 * j]     = eta16;
+                e_dst[2 * j + 1] = lbj.etamax;
+              }
+            }
+          }
+          k = next_k;
+        }
+        return !u.active_branches.empty();
+      }
+
+      // Pass 4 (dep_stride >= 3, or dep_stride == 2 fallback): check
+      // intermediate steps [first_dep_i, n_omega - 1) only; fill terminal
+      // step n_omega - 1 from live_branches.
+      const size_t check_end = n_omega - 1;
+      if (u.cur_rho_acbd.size() < n_omega) u.cur_rho_acbd.resize(n_omega);
+      if (u.cur_eta_acbd.size() < n_omega) u.cur_eta_acbd.resize(n_omega);
+
+      if (inline_om)
+      {
+        const LiveBranch* prev_lb = nullptr;
+        size_t prev_valid_i = first_dep_i;
+
+        for (size_t k = 0; k < n_live; )
+        {
+          const auto& lb = live_branches[k];
+
+          size_t start_i = first_dep_i;
+          if (prev_lb != nullptr)
+          {
+            while (start_i < prev_valid_i)
+            {
+              const size_t m = static_cast<size_t>(ap[start_i + 1] - 2);
+              if (!same_om5(lb.om[m], prev_lb->om[m])) break;
+              ++start_i;
+            }
+          }
+
+          bool couple = true;
+          size_t fail_m = 0;
+          size_t i = start_i;
+          for (; i < check_end; ++i)
+          {
+            const size_t m = static_cast<size_t>(ap[i + 1] - 2);
+            const uint8_t* const om = lb.om[m];
+            const int rho = su3::Rho(k_omega[i].u3().lam(), k_omega[i].u3().mu(),
+                                     om[0], om[1],
+                                     b_omega[i].u3().lam(), b_omega[i].u3().mu());
+            if (rho == 0)
+            {
+              couple = false;
+              fail_m = m;
+              break;
+            }
+            const u4::irrep o4(static_cast<utils::UInt8>(om[2]),
+                               static_cast<utils::UInt8>(om[3]),
+                               static_cast<utils::UInt8>(om[4]));
+            const int eta = u4::Eta(k_omega[i].u4(), o4, b_omega[i].u4());
+            if (eta == 0)
+            {
+              couple = false;
+              fail_m = m;
+              break;
+            }
+            u.cur_rho_acbd[i] = static_cast<uint16_t>(rho);
+            u.cur_eta_acbd[i] = static_cast<uint16_t>(eta);
+          }
+
+          prev_lb = &lb;
+          prev_valid_i = i;
+
+          if (couple)
+          {
+            u.cur_rho_acbd[check_end] = lb.rhomax;
+            u.cur_eta_acbd[check_end] = lb.etamax;
+
+            const uint32_t pos =
+                static_cast<uint32_t>(u.surviving_omega_idx.size());
+            u.surviving_omega_idx.push_back(lb.orig_idx);
+            u.active_branches.push_back({pos, lb.handle});
+            const size_t old_sz = u.rho_acbd.size();
+            u.rho_acbd.resize(old_sz + dep_stride);
+            u.eta_acbd.resize(old_sz + dep_stride);
+            std::memcpy(u.rho_acbd.data() + old_sz,
+                        u.cur_rho_acbd.data() + first_dep_i,
+                        dep_stride * sizeof(uint16_t));
+            std::memcpy(u.eta_acbd.data() + old_sz,
+                        u.cur_eta_acbd.data() + first_dep_i,
+                        dep_stride * sizeof(uint16_t));
+            ++k;
+          }
+          else if (can_skip && fail_m < 2)
+          {
+            k = lb.skip[fail_m];
+          }
+          else
+          {
+            ++k;
+          }
+        }
+        return !u.active_branches.empty();
+      }
+
+      // Generic fallback for >4 active shells (Omega.size() > 3).
+      std::span<const U3xU4::OmegaElement> prev_omega;
+      bool has_prev_omega = false;
+      size_t prev_valid_i = first_dep_i;
+      size_t last_fail_m = 0;
+      const U3xU4::irrep* last_fail_irr = nullptr;
+
+      for (size_t k = 0; k < n_live; ++k)
+      {
+        const auto& lb = live_branches[k];
+        const std::span<const U3xU4::OmegaElement> Omega =
+            get_omega(lb.orig_idx);
+
+        if (last_fail_irr != nullptr &&
+            same_su3_su4(Omega[last_fail_m].u3u4(), *last_fail_irr))
+          continue;
+
+        size_t start_i = first_dep_i;
+        if (has_prev_omega)
+        {
+          while (start_i < prev_valid_i)
+          {
+            const size_t m = static_cast<size_t>(ap[start_i + 1] - 2);
+            if (!same_su3_su4(Omega[m].u3u4(), prev_omega[m].u3u4())) break;
+            ++start_i;
+          }
+        }
+
+        bool couple = true;
+        size_t i = start_i;
+        for (; i < check_end; ++i)
+        {
+          const size_t m = static_cast<size_t>(ap[i + 1] - 2);
+          const auto& o_irr = Omega[m];
+          const int rho = u3::Rho(k_omega[i].u3(), o_irr.u3(), b_omega[i].u3());
+          if (rho == 0)
+          {
+            couple = false;
+            last_fail_m = m;
+            last_fail_irr = &o_irr.u3u4();
+            break;
+          }
+          const int eta = u4::Eta(k_omega[i].u4(), o_irr.u4(), b_omega[i].u4());
+          if (eta == 0)
+          {
+            couple = false;
+            last_fail_m = m;
+            last_fail_irr = &o_irr.u3u4();
+            break;
+          }
+          u.cur_rho_acbd[i] = static_cast<uint16_t>(rho);
+          u.cur_eta_acbd[i] = static_cast<uint16_t>(eta);
+        }
+
+        prev_omega = Omega;
+        has_prev_omega = true;
+        prev_valid_i = i;
+
+        if (couple)
+        {
+          u.cur_rho_acbd[check_end] = lb.rhomax;
+          u.cur_eta_acbd[check_end] = lb.etamax;
+          const uint32_t pos =
+              static_cast<uint32_t>(u.surviving_omega_idx.size());
+          u.surviving_omega_idx.push_back(lb.orig_idx);
+          u.active_branches.push_back({pos, lb.handle});
+          const size_t old_sz = u.rho_acbd.size();
+          u.rho_acbd.resize(old_sz + dep_stride);
+          u.eta_acbd.resize(old_sz + dep_stride);
+          std::memcpy(u.rho_acbd.data() + old_sz,
+                      u.cur_rho_acbd.data() + first_dep_i,
+                      dep_stride * sizeof(uint16_t));
+          std::memcpy(u.eta_acbd.data() + old_sz,
+                      u.cur_eta_acbd.data() + first_dep_i,
+                      dep_stride * sizeof(uint16_t));
+        }
+      }
+
+      return !u.active_branches.empty();
+    }
+
     // Build the exact row-major SpectatorMap expanding factored core indices
     // (cf, ci) and diagonal spectator index d in [0, D) onto full (p_bra, p_ket)
     // indices for any mix of leading, interior, and trailing passive shells.
@@ -475,6 +907,45 @@ namespace U3xU4
                       [&](size_t) -> std::span<const OmegaElement>
                       { return T.Omegas(); },
                       bra, ket, prevalidated, branch_perm);
+  }
+
+  bool UnifiedShareGammas::unify_live(const MultiShellTensor_ShareGammas_phys& T,
+                                      const ManyNucleonBasis::Irrep& bra,
+                                      const ManyNucleonBasis::Irrep& ket,
+                                      std::span<const LiveBranch> live_branches,
+                                      bool first_shell_checked,
+                                      uint32_t shell_mask,
+                                      const uint8_t* g0_irrep,
+                                      const uint8_t* ubra_shells)
+  {
+    gammas_ptr = &T.Gammas();
+    share_tensor = &T;
+    single_omega = {};
+    const auto& branches = T.Omegas_LLSSTTstrengths();
+    return unify_live_impl(*this, T.Gammas(), live_branches,
+                           [&](size_t b) -> std::span<const OmegaElement>
+                           { return branches[b].first; },
+                           bra, ket, first_shell_checked, shell_mask,
+                           g0_irrep, ubra_shells);
+  }
+
+  bool UnifiedShareGammas::unify_live(const MultiShellTensor_phys& T,
+                                      const ManyNucleonBasis::Irrep& bra,
+                                      const ManyNucleonBasis::Irrep& ket,
+                                      std::span<const LiveBranch> live_branches,
+                                      bool first_shell_checked,
+                                      uint32_t shell_mask,
+                                      const uint8_t* g0_irrep,
+                                      const uint8_t* ubra_shells)
+  {
+    gammas_ptr = &T.Gammas();
+    share_tensor = nullptr;
+    single_omega = T.Omegas();
+    return unify_live_impl(*this, T.Gammas(), live_branches,
+                           [&](size_t) -> std::span<const OmegaElement>
+                           { return T.Omegas(); },
+                           bra, ket, first_shell_checked, shell_mask,
+                           g0_irrep, ubra_shells);
   }
 
   void UnifiedShareGammas::compute_RMEs_stream(

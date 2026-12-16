@@ -309,6 +309,134 @@ namespace U3xU4
     std::vector<WActiveCol> w_touched_cols;
     std::vector<double> w_buf;
 
+    // Per-block tensor live-branch cache: maps (tensor_id, bra_lbl_id,
+    // ket_lbl_id) -> contiguous span in live_{w,b}_pool of branches passing
+    // terminal (Rho > 0, Eta > 0) and non-empty WBlockCache handle.
+    struct TensorLiveKey
+    {
+      uint32_t tensor_id;
+      uint32_t bra_lbl_id;
+      uint32_t ket_lbl_id;
+      bool operator==(const TensorLiveKey&) const = default;
+    };
+
+    struct TensorLiveKeyHash
+    {
+      using is_avalanching = void;
+
+      size_t operator()(const TensorLiveKey& k) const noexcept
+      {
+        const uint64_t a = (uint64_t(k.tensor_id) << 32) | k.bra_lbl_id;
+        return static_cast<size_t>(
+            rme_detail::mix64(rme_detail::mix64(a) ^ uint64_t(k.ket_lbl_id)));
+      }
+    };
+
+    struct LiveSpan
+    {
+      uint32_t off = 0;
+      uint32_t cnt = 0;
+    };
+
+    boost::unordered_flat_map<TensorLiveKey, LiveSpan, TensorLiveKeyHash>
+        tensor_live_w_map;
+    std::vector<LiveBranch> live_w_pool;
+    uint64_t w_epoch = 1;
+
+    boost::unordered_flat_map<TensorLiveKey, LiveSpan, TensorLiveKeyHash>
+        tensor_live_b_map;
+    std::vector<LiveBranch> live_b_pool;
+    uint64_t c_epoch = 1;
+
+    static LiveBranch make_live_branch(uint32_t orig_idx, uint32_t handle,
+                                       uint16_t rhomax, uint16_t etamax,
+                                       std::span<const OmegaElement> om) noexcept
+    {
+      LiveBranch lb{};
+      lb.orig_idx = orig_idx;
+      lb.handle = handle;
+      lb.rhomax = rhomax;
+      lb.etamax = etamax;
+      const size_t n_om = om.size();
+      lb.n_om = static_cast<uint8_t>(std::min<size_t>(n_om, 255));
+      const size_t n_copy = std::min<size_t>(n_om, 3);
+      for (size_t m = 0; m < n_copy; ++m)
+      {
+        const auto& u = om[m].u3u4();
+        lb.om[m][0] = static_cast<uint8_t>(u.lam());
+        lb.om[m][1] = static_cast<uint8_t>(u.mu());
+        lb.om[m][2] = static_cast<uint8_t>(u.P1());
+        lb.om[m][3] = static_cast<uint8_t>(u.P2());
+        lb.om[m][4] = static_cast<uint8_t>(u.P3());
+      }
+      return lb;
+    }
+
+    static bool same_om5(const uint8_t a[5], const uint8_t b[5]) noexcept
+    {
+      return a[0] == b[0] && a[1] == b[1] &&
+             a[2] == b[2] && a[3] == b[3] && a[4] == b[4];
+    }
+
+    // Populate inline skip[0] and skip[1] in-place on live pool [off..off+cnt).
+    static void fill_live_skips(LiveBranch* base, uint32_t cnt) noexcept
+    {
+      if (cnt == 0) return;
+      if (cnt == 1)
+      {
+        base[0].skip[0] = 1;
+        base[0].skip[1] = 1;
+        return;
+      }
+      if (cnt > 65535) return;
+
+      const uint8_t n_om = base[0].n_om;
+      const uint16_t end_idx = static_cast<uint16_t>(cnt);
+      base[cnt - 1].skip[0] = end_idx;
+      base[cnt - 1].skip[1] = end_idx;
+
+      if (n_om == 0)
+      {
+        for (uint32_t k = 0; k + 1 < cnt; ++k)
+        {
+          base[k].skip[0] = end_idx;
+          base[k].skip[1] = end_idx;
+        }
+        return;
+      }
+
+      if (n_om == 1)
+      {
+        for (size_t k = cnt - 1; k-- > 0;)
+        {
+          const uint16_t k1 = static_cast<uint16_t>(k + 1);
+          const uint16_t s0 =
+              same_om5(base[k].om[0], base[k + 1].om[0]) ? base[k + 1].skip[0]
+                                                         : k1;
+          base[k].skip[0] = s0;
+          base[k].skip[1] = k1;
+        }
+        return;
+      }
+
+      for (size_t k = cnt - 1; k-- > 0;)
+      {
+        const uint16_t k1 = static_cast<uint16_t>(k + 1);
+        if (same_om5(base[k].om[0], base[k + 1].om[0]))
+        {
+          base[k].skip[0] = base[k + 1].skip[0];
+          base[k].skip[1] =
+              same_om5(base[k].om[1], base[k + 1].om[1]) ? base[k + 1].skip[1]
+                                                         : k1;
+        }
+        else
+        {
+          base[k].skip[0] = k1;
+          base[k].skip[1] = k1;
+        }
+      }
+    }
+
 #ifdef SAM_ME_STATS
     struct Stats
     {
@@ -337,6 +465,9 @@ namespace U3xU4
       branch_map.clear();
       items.clear();
       branch_items.resize(1);
+      tensor_live_b_map.clear();
+      live_b_pool.clear();
+      ++c_epoch;
     }
 
     void clear_w()
@@ -345,6 +476,9 @@ namespace U3xU4
       w_entries.resize(1);
       w_cols_pool.clear();
       w_data_pool.clear();
+      tensor_live_w_map.clear();
+      live_w_pool.clear();
+      ++w_epoch;
     }
 
     void set_block(uint32_t blk)
@@ -376,6 +510,10 @@ namespace U3xU4
         if (y_buf.capacity() > 1'000'000) std::vector<double>().swap(y_buf);
         if (delta_buf.capacity() > 1'000'000)
           std::vector<double>().swap(delta_buf);
+        if (live_w_pool.capacity() > max_w_entries)
+          std::vector<LiveBranch>().swap(live_w_pool);
+        if (live_b_pool.capacity() > max_branch_entries)
+          std::vector<LiveBranch>().swap(live_b_pool);
 
         cur_block = blk;
       }
@@ -384,10 +522,12 @@ namespace U3xU4
     // Evict small-pq W pool between tensors (never mid-tensor) so active
     // branch w_id handles stay valid through compute_RMEs_stream().
     // Threshold at max_w_doubles / 2 prevents std::vector 2x doubling past cap.
-    void maybe_evict_w()
+    // Returns true iff eviction occurred.
+    bool maybe_evict_w()
     {
       if (w_data_pool.size() >= max_w_doubles / 2 ||
-          w_map.size() >= max_w_entries)
+          w_map.size() >= max_w_entries ||
+          live_w_pool.size() >= max_w_entries)
       {
         clear_w();
         if (w_data_pool.capacity() > max_w_doubles)
@@ -395,7 +535,9 @@ namespace U3xU4
           std::vector<double>().swap(w_data_pool);
           std::vector<WActiveCol>().swap(w_cols_pool);
         }
+        return true;
       }
+      return false;
     }
 
     // Evict component/branch caches cleanly between pairs (y_touched.empty()
@@ -404,7 +546,8 @@ namespace U3xU4
     {
       assert(y_touched.empty());
       if (c_data_pool.size() >= max_c_doubles / 2 ||
-          branch_map.size() >= max_branch_entries)
+          branch_map.size() >= max_branch_entries ||
+          live_b_pool.size() >= max_branch_entries)
       {
         clear_c_and_branch();
         if (c_data_pool.capacity() > max_c_doubles)
@@ -983,6 +1126,215 @@ namespace U3xU4
       return id;
     }
 
+    // Return (building once per block) the sorted live-branch span {off, cnt}
+    // into live_w_pool / live_w_skip for tensor_id in the small-pq direct-W
+    // path: each branch passes terminal Rho/Eta > 0 and has a non-empty WEntry.
+    template <typename TensorType, class CGCs, class Racah9, class U3DB,
+              class U4DB, class LabelsVec>
+    LiveSpan get_or_build_live_w_span(
+        uint32_t tensor_id, const TensorType& tensor,
+        const TensorShellInfo& tensor_shell_info,
+        uint32_t bra_lbl_id, uint32_t ket_lbl_id,
+        const U3xU4::irrep& bra_irr, const U3xU4::irrep& ket_irr,
+        const LabelsVec& bra_labels, size_t bra_dim,
+        const LabelsVec& ket_labels, size_t ket_dim,
+        double cgcJ,
+        int ket_JJ, int JJ_opt, int bra_JJ,
+        int ket_MMT, int MMT_opt, int bra_MMT,
+        CGCs& cgcs, Racah9& racah9,
+        U3DB& wigU3SO3db, U4DB& wigU4SU2SU2db)
+    {
+      const TensorLiveKey key{tensor_id, bra_lbl_id, ket_lbl_id};
+      if (auto it = tensor_live_w_map.find(key); it != tensor_live_w_map.end())
+        return it->second;
+
+      const uint32_t off = static_cast<uint32_t>(live_w_pool.size());
+      const uint32_t branch_base = tensor_shell_info.branch_offset[tensor_id];
+      const uint32_t* branch_perm =
+          tensor_shell_info.branch_perm.data() + branch_base;
+
+      const size_t nb = [&]() -> size_t
+      {
+        if constexpr (std::is_same_v<TensorType,
+                                     MultiShellTensor_ShareGammas_phys>)
+          return tensor.Omegas_LLSSTTstrengths().size();
+        else
+          return 1;
+      }();
+
+      const auto& gammas = tensor.Gammas();
+      for (size_t k = 0; k < nb; ++k)
+      {
+        const uint32_t orig_idx = branch_perm[k];
+        const std::span<const OmegaElement> om = [&]() -> std::span<const OmegaElement>
+        {
+          if constexpr (std::is_same_v<TensorType,
+                                       MultiShellTensor_ShareGammas_phys>)
+            return tensor.Omegas_LLSSTTstrengths()[orig_idx].first;
+          else
+            return tensor.Omegas();
+        }();
+        const U3xU4::irrep& irr =
+            om.empty() ? gammas[0].u3u4() : om.back().u3u4();
+
+        const int rhomax = u3::Rho(ket_irr.u3(), irr.u3(), bra_irr.u3());
+        if (rhomax == 0) continue;
+        const int etamax = u4::Eta(ket_irr.u4(), irr.u4(), bra_irr.u4());
+        if (etamax == 0) continue;
+
+        const size_t tensor_amax =
+            tensor_shell_info.branch_amax[branch_base + orig_idx];
+        const auto& LLSSTTstrengths = [&]() -> const auto&
+        {
+          if constexpr (std::is_same_v<TensorType,
+                                       MultiShellTensor_ShareGammas_phys>)
+            return tensor.Omegas_LLSSTTstrengths()[orig_idx].second;
+          else
+            return tensor.LLSSTTstrengths();
+        }();
+
+        const uint32_t w_id = get_or_build_direct_w(
+            tensor_id, orig_idx, bra_lbl_id, ket_lbl_id, bra_irr, ket_irr, irr,
+            bra_labels, bra_dim, ket_labels, ket_dim, tensor_amax,
+            static_cast<size_t>(rhomax), static_cast<size_t>(etamax),
+            LLSSTTstrengths, cgcJ, ket_JJ, JJ_opt, bra_JJ, ket_MMT, MMT_opt,
+            bra_MMT, cgcs, racah9, wigU3SO3db, wigU4SU2SU2db);
+        if (w_id != kEmptyWId)
+        {
+          live_w_pool.push_back(make_live_branch(
+              orig_idx, w_id, static_cast<uint16_t>(rhomax),
+              static_cast<uint16_t>(etamax), om));
+        }
+      }
+
+      const uint32_t cnt = static_cast<uint32_t>(live_w_pool.size()) - off;
+      fill_live_skips(live_w_pool.data() + off, cnt);
+      const LiveSpan span{off, cnt};
+      tensor_live_w_map.emplace(key, span);
+      return span;
+    }
+
+    // Return (building once per block) the sorted live-branch span {off, cnt}
+    // into live_b_pool for tensor_id in the large-pq Y_c path.
+    template <typename TensorType, class CGCs, class Racah9, class U3DB,
+              class U4DB, class LabelsVec>
+    LiveSpan get_or_build_live_b_span(
+        uint32_t tensor_id, const TensorType& tensor,
+        const TensorShellInfo& tensor_shell_info,
+        uint32_t bra_lbl_id, uint32_t ket_lbl_id,
+        const U3xU4::irrep& bra_irr, const U3xU4::irrep& ket_irr,
+        const LabelsVec& bra_labels, size_t bra_dim,
+        const LabelsVec& ket_labels, size_t ket_dim,
+        double cgcJ,
+        int ket_JJ, int JJ_opt, int bra_JJ,
+        int ket_MMT, int MMT_opt, int bra_MMT,
+        CGCs& cgcs, Racah9& racah9,
+        U3DB& wigU3SO3db, U4DB& wigU4SU2SU2db)
+    {
+      const TensorLiveKey key{tensor_id, bra_lbl_id, ket_lbl_id};
+      if (auto it = tensor_live_b_map.find(key); it != tensor_live_b_map.end())
+        return it->second;
+
+      const uint32_t off = static_cast<uint32_t>(live_b_pool.size());
+      const uint32_t branch_base = tensor_shell_info.branch_offset[tensor_id];
+      const uint32_t* branch_perm =
+          tensor_shell_info.branch_perm.data() + branch_base;
+
+      const size_t nb = [&]() -> size_t
+      {
+        if constexpr (std::is_same_v<TensorType,
+                                     MultiShellTensor_ShareGammas_phys>)
+          return tensor.Omegas_LLSSTTstrengths().size();
+        else
+          return 1;
+      }();
+
+      const auto& gammas = tensor.Gammas();
+      for (size_t k = 0; k < nb; ++k)
+      {
+        const uint32_t orig_idx = branch_perm[k];
+        const std::span<const OmegaElement> om = [&]() -> std::span<const OmegaElement>
+        {
+          if constexpr (std::is_same_v<TensorType,
+                                       MultiShellTensor_ShareGammas_phys>)
+            return tensor.Omegas_LLSSTTstrengths()[orig_idx].first;
+          else
+            return tensor.Omegas();
+        }();
+        const U3xU4::irrep& irr =
+            om.empty() ? gammas[0].u3u4() : om.back().u3u4();
+
+        const int rhomax = u3::Rho(ket_irr.u3(), irr.u3(), bra_irr.u3());
+        if (rhomax == 0) continue;
+        const int etamax = u4::Eta(ket_irr.u4(), irr.u4(), bra_irr.u4());
+        if (etamax == 0) continue;
+
+        const WKey bkey{tensor_id, orig_idx, bra_lbl_id, ket_lbl_id};
+        uint32_t b_id;
+        if (auto it = branch_map.find(bkey); it != branch_map.end())
+        {
+          b_id = it->second;
+        }
+        else
+        {
+          const auto& LLSSTTstrengths = [&]() -> const auto&
+          {
+            if constexpr (std::is_same_v<TensorType,
+                                         MultiShellTensor_ShareGammas_phys>)
+              return tensor.Omegas_LLSSTTstrengths()[orig_idx].second;
+            else
+              return tensor.LLSSTTstrengths();
+          }();
+
+          const uint32_t first = static_cast<uint32_t>(items.size());
+          for (const auto& [kmax, LL, zmax, SS, TT, strengths] :
+               LLSSTTstrengths)
+          {
+            const uint32_t c_id = get_component(
+                bra_irr, ket_irr, irr, static_cast<size_t>(kmax), LL,
+                static_cast<size_t>(zmax), SS, TT,
+                static_cast<size_t>(rhomax), static_cast<size_t>(etamax),
+                bra_lbl_id, ket_lbl_id, bra_labels, bra_dim, ket_labels,
+                ket_dim, cgcJ, ket_JJ, JJ_opt, bra_JJ, ket_MMT, MMT_opt,
+                bra_MMT, cgcs, racah9, wigU3SO3db, wigU4SU2SU2db);
+            if (c_id == kEmptyComp) continue;
+
+            const double* s_ptr = nullptr;
+            if constexpr (requires { strengths->data(); })
+              s_ptr = strengths->data();
+            else
+              s_ptr = strengths.data();
+            items.push_back({c_id, s_ptr});
+          }
+
+          const uint32_t last = static_cast<uint32_t>(items.size());
+          if (last > first)
+          {
+            b_id = static_cast<uint32_t>(branch_items.size());
+            branch_items.emplace_back(first, last);
+          }
+          else
+          {
+            b_id = kEmptyBranch;
+          }
+          branch_map.emplace(bkey, b_id);
+        }
+
+        if (b_id != kEmptyBranch)
+        {
+          live_b_pool.push_back(make_live_branch(
+              orig_idx, b_id, static_cast<uint16_t>(rhomax),
+              static_cast<uint16_t>(etamax), om));
+        }
+      }
+
+      const uint32_t cnt = static_cast<uint32_t>(live_b_pool.size()) - off;
+      fill_live_skips(live_b_pool.data() + off, cnt);
+      const LiveSpan span{off, cnt};
+      tensor_live_b_map.emplace(key, span);
+      return span;
+    }
+
     // Y_c += phase * R * strengths_c for one branch, from a streaming
     // RmeStepBuf R (row-major [(bra_a, ket_a) x (a0, rho, eta)]) and the
     // branch strengths of component c (row-major [a0 x (k, z)]).
@@ -1472,7 +1824,6 @@ namespace U3xU4
       bool lazy_zero_me = false,
       uint32_t gamma_run_id = std::numeric_limits<uint32_t>::max())
   {
-    const size_t n_omega = ubra.omega.size();
     const size_t n_shells_u = ubra.gamma.size();
     const size_t me_size = bra_amax * bra_dim * ket_amax * ket_dim;
     assert(w_cache.y_touched.empty());
@@ -1486,27 +1837,49 @@ namespace U3xU4
             : nullptr;
     if (has_sst_ids) single_rme_cache.sync_bound(&tensor_shell_info, RMEdb);
 
+    const bool small_pq = (bra_dim * ket_dim <= WBlockCache::kDirectWMaxPQ);
     const size_t n_t2 = tensors2.size();
+    uint8_t ubra_shells_buf[32];
+    const uint8_t* ubra_shells_ptr = nullptr;
+    if (n_shells_u > 0 && n_shells_u <= 32)
+    {
+      for (size_t s = 0; s < n_shells_u; ++s)
+        ubra_shells_buf[s] = static_cast<uint8_t>(ubra.gamma[s].shell());
+      ubra_shells_ptr = ubra_shells_buf;
+    }
+    const TensorUnifyMeta* const meta_arr =
+        tensor_shell_info.unify_meta.empty()
+            ? nullptr
+            : tensor_shell_info.unify_meta.data();
+
+    GammaRunCache* gr_ptr = nullptr;
     uint8_t* gr_state = nullptr;
     int8_t* gr_phases = nullptr;
     RmeStepView* gr_views = nullptr;
     double* gr_vac_ann2 = nullptr;
     uint8_t* gr_vac_ann2_ready = nullptr;
+    uint32_t* gr_live_off = nullptr;
+    uint32_t* gr_live_cnt = nullptr;
     if (gamma_run_id != std::numeric_limits<uint32_t>::max() &&
         n_shells_u > 0 && n_t2 > 0)
     {
       auto& gr = rme_scratch.gamma_run;
       gr.begin_run(gamma_run_id, n_t2, n_shells_u);
+      gr.sync_live(n_t2, bra_lbl_id, ket_lbl_id, small_pq,
+                   small_pq ? w_cache.w_epoch : w_cache.c_epoch);
+      gr_ptr = &gr;
       gr_state = gr.state.data();
       gr_phases = gr.phases.data();
       gr_views = gr.views.data();
       gr_vac_ann2 = gr.vac_ann2.data();
       gr_vac_ann2_ready = gr.vac_ann2_ready.data();
+      gr_live_off = gr.live_off.data();
+      gr_live_cnt = gr.live_cnt.data();
     }
 
     // Small-column path: fold strengths into a compact flat-pool WEntry per
     // branch (built from CEntry) and stream MEs += phase * R * W^T directly.
-    if (bra_dim * ket_dim <= WBlockCache::kDirectWMaxPQ)
+    if (small_pq)
     {
       bool touched = false;
       struct StreamCtxW
@@ -1560,15 +1933,55 @@ namespace U3xU4
         if (gr_state != nullptr && gr_state[ti] == GammaRunCache::kZero)
           continue;
         const auto tensor_id = tensors2[ti];
-        if (tensor_shell_info.first_shell[tensor_id] > max_first_shell) continue;
+        const uint8_t fsh = meta_arr ? meta_arr[tensor_id].first_shell
+                                     : tensor_shell_info.first_shell[tensor_id];
+        if (fsh > max_first_shell) continue;
+
         const auto& tensor = tensors[tensor_id];
-        const uint32_t branch_base = tensor_shell_info.branch_offset[tensor_id];
-        const uint32_t* branch_perm =
-            tensor_shell_info.branch_perm.data() + branch_base;
+        uint32_t live_off = 0, live_cnt = 0;
+        if (gr_live_cnt != nullptr &&
+            gr_live_cnt[ti] != GammaRunCache::kUncachedLive)
+        {
+          live_cnt = gr_live_cnt[ti];
+          if (live_cnt == 0) continue;
+          live_off = gr_live_off[ti];
+        }
+        else
+        {
+          if (w_cache.maybe_evict_w() && gr_ptr != nullptr)
+          {
+            gr_ptr->sync_live(n_t2, bra_lbl_id, ket_lbl_id, true,
+                              w_cache.w_epoch);
+            gr_live_off = gr_ptr->live_off.data();
+            gr_live_cnt = gr_ptr->live_cnt.data();
+          }
+#ifdef TIME_ASSEMBLY
+          AsmScope _sw(g_asm_prof[ASM_TID].work);
+#endif
+          const WBlockCache::LiveSpan sp = w_cache.get_or_build_live_w_span(
+              static_cast<uint32_t>(tensor_id), tensor, tensor_shell_info,
+              bra_lbl_id, ket_lbl_id, bra_irr, ket_irr, bra_labels, bra_dim,
+              ket_labels, ket_dim, cgcJ, ket_JJ, JJ_opt, bra_JJ, ket_MMT,
+              MMT_opt, bra_MMT, cgcs, racah9, wigU3SO3db, wigU4SU2SU2db);
+          live_off = sp.off;
+          live_cnt = sp.cnt;
+          if (gr_live_cnt != nullptr)
+          {
+            gr_live_off[ti] = live_off;
+            gr_live_cnt[ti] = live_cnt;
+          }
+          if (live_cnt == 0) continue;
+        }
+
+        const std::span<const LiveBranch> live(
+            w_cache.live_w_pool.data() + live_off, live_cnt);
+        const uint32_t sh_mask = meta_arr ? meta_arr[tensor_id].shell_mask : 0u;
+        const uint8_t* g0_ptr = meta_arr ? meta_arr[tensor_id].g0 : nullptr;
 
         ASM_TIC(_t_unify);
-        const bool ok = uT_view.unify(tensor, ubra, uket, /*prevalidated=*/true,
-                                      branch_perm);
+        const bool ok = uT_view.unify_live(tensor, ubra, uket, live,
+                                           /*first_shell_checked=*/true,
+                                           sh_mask, g0_ptr, ubra_shells_ptr);
         ASM_TOC(unify, _t_unify);
 #ifdef SAM_ME_STATS
         w_cache.stats.tensors_visited++;
@@ -1577,60 +1990,8 @@ namespace U3xU4
 #ifdef SAM_ME_STATS
         w_cache.stats.unify_ok++;
         w_cache.stats.branches += uT_view.n_branches();
-#endif
-
-        w_cache.maybe_evict_w();
-        uT_view.active_branches.clear();
-        {
-#ifdef TIME_ASSEMBLY
-          AsmScope _sw(g_asm_prof[ASM_TID].work);
-#endif
-          const size_t n_br = uT_view.n_branches();
-          for (size_t b = 0; b < n_br; ++b)
-          {
-            const uint32_t orig_idx = uT_view.surviving_omega_idx[b];
-            const auto& irr = uT_view.terminal_irrep(orig_idx);
-            const size_t tensor_amax =
-                tensor_shell_info.branch_amax[branch_base + orig_idx];
-            const size_t rhomax =
-                (n_omega > 0)
-                    ? static_cast<size_t>(uT_view.branch_rho_acbd(b, n_omega - 1))
-                    : static_cast<size_t>(
-                          u3::Rho(ket_irr.u3(), irr.u3(), bra_irr.u3()));
-            const size_t etamax =
-                (n_omega > 0)
-                    ? static_cast<size_t>(uT_view.branch_eta_acbd(b, n_omega - 1))
-                    : static_cast<size_t>(
-                          u4::Eta(ket_irr.u4(), irr.u4(), bra_irr.u4()));
-
-            const auto& LLSSTTstrengths = [&]() -> const auto&
-            {
-              if constexpr (std::is_same_v<TensorType,
-                                           MultiShellTensor_ShareGammas_phys>)
-                return tensor.Omegas_LLSSTTstrengths()[orig_idx].second;
-              else
-                return tensor.LLSSTTstrengths();
-            }();
-
-            const uint32_t w_id = w_cache.get_or_build_direct_w(
-                static_cast<uint32_t>(tensor_id), orig_idx,
-                bra_lbl_id, ket_lbl_id,
-                bra_irr, ket_irr, irr,
-                bra_labels, bra_dim, ket_labels, ket_dim,
-                tensor_amax, rhomax, etamax, LLSSTTstrengths,
-                cgcJ, ket_JJ, JJ_opt, bra_JJ,
-                ket_MMT, MMT_opt, bra_MMT,
-                cgcs, racah9, wigU3SO3db, wigU4SU2SU2db);
-            if (w_id != WBlockCache::kEmptyWId)
-              uT_view.active_branches.push_back(
-                  {static_cast<uint32_t>(b), w_id});
-          }
-        }
-#ifdef SAM_ME_STATS
         w_cache.stats.active += uT_view.active_branches.size();
 #endif
-
-        if (uT_view.active_branches.empty()) continue;
 
         StreamCtxW sctx{&w_cache, uT_view.active_branches.data(),
                         bra_amax, bra_dim, ket_amax, ket_dim, me_size,
@@ -1690,15 +2051,48 @@ namespace U3xU4
       if (gr_state != nullptr && gr_state[ti] == GammaRunCache::kZero)
         continue;
       const auto tensor_id = tensors2[ti];
-      if (tensor_shell_info.first_shell[tensor_id] > max_first_shell) continue;
+      const uint8_t fsh = meta_arr ? meta_arr[tensor_id].first_shell
+                                   : tensor_shell_info.first_shell[tensor_id];
+      if (fsh > max_first_shell) continue;
       const auto& tensor = tensors[tensor_id];
-      const uint32_t branch_base = tensor_shell_info.branch_offset[tensor_id];
-      const uint32_t* branch_perm =
-          tensor_shell_info.branch_perm.data() + branch_base;
+
+      uint32_t live_off = 0, live_cnt = 0;
+      if (gr_live_cnt != nullptr &&
+          gr_live_cnt[ti] != GammaRunCache::kUncachedLive)
+      {
+        live_cnt = gr_live_cnt[ti];
+        if (live_cnt == 0) continue;
+        live_off = gr_live_off[ti];
+      }
+      else
+      {
+#ifdef TIME_ASSEMBLY
+        AsmScope _sw(g_asm_prof[ASM_TID].work);
+#endif
+        const WBlockCache::LiveSpan sp = w_cache.get_or_build_live_b_span(
+            static_cast<uint32_t>(tensor_id), tensor, tensor_shell_info,
+            bra_lbl_id, ket_lbl_id, bra_irr, ket_irr, bra_labels, bra_dim,
+            ket_labels, ket_dim, cgcJ, ket_JJ, JJ_opt, bra_JJ, ket_MMT, MMT_opt,
+            bra_MMT, cgcs, racah9, wigU3SO3db, wigU4SU2SU2db);
+        live_off = sp.off;
+        live_cnt = sp.cnt;
+        if (gr_live_cnt != nullptr)
+        {
+          gr_live_off[ti] = live_off;
+          gr_live_cnt[ti] = live_cnt;
+        }
+        if (live_cnt == 0) continue;
+      }
+
+      const std::span<const LiveBranch> live(
+          w_cache.live_b_pool.data() + live_off, live_cnt);
+      const uint32_t sh_mask = meta_arr ? meta_arr[tensor_id].shell_mask : 0u;
+      const uint8_t* g0_ptr = meta_arr ? meta_arr[tensor_id].g0 : nullptr;
 
       ASM_TIC(_t_unify);
-      const bool ok = uT_view.unify(tensor, ubra, uket, /*prevalidated=*/true,
-                                    branch_perm);
+      const bool ok = uT_view.unify_live(tensor, ubra, uket, live,
+                                         /*first_shell_checked=*/true,
+                                         sh_mask, g0_ptr, ubra_shells_ptr);
       ASM_TOC(unify, _t_unify);
 #ifdef SAM_ME_STATS
       w_cache.stats.tensors_visited++;
@@ -1707,93 +2101,8 @@ namespace U3xU4
 #ifdef SAM_ME_STATS
       w_cache.stats.unify_ok++;
       w_cache.stats.branches += uT_view.n_branches();
-#endif
-
-      // Map surviving branches to their cached non-vanishing component lists
-      // before computing RMEs.
-      uT_view.active_branches.clear();
-      {
-#ifdef TIME_ASSEMBLY
-        AsmScope _sw(g_asm_prof[ASM_TID].work);
-#endif
-        const size_t n_br = uT_view.n_branches();
-        for (size_t b = 0; b < n_br; ++b)
-        {
-          const uint32_t orig_idx = uT_view.surviving_omega_idx[b];
-          const WBlockCache::WKey bkey{static_cast<uint32_t>(tensor_id),
-                                       orig_idx, bra_lbl_id, ket_lbl_id};
-          uint32_t b_id;
-          if (auto it = w_cache.branch_map.find(bkey);
-              it != w_cache.branch_map.end())
-          {
-            b_id = it->second;
-          }
-          else
-          {
-            const auto& irr = uT_view.terminal_irrep(orig_idx);
-            const size_t rhomax =
-                (n_omega > 0)
-                    ? static_cast<size_t>(uT_view.branch_rho_acbd(b, n_omega - 1))
-                    : static_cast<size_t>(
-                          u3::Rho(ket_irr.u3(), irr.u3(), bra_irr.u3()));
-            const size_t etamax =
-                (n_omega > 0)
-                    ? static_cast<size_t>(uT_view.branch_eta_acbd(b, n_omega - 1))
-                    : static_cast<size_t>(
-                          u4::Eta(ket_irr.u4(), irr.u4(), bra_irr.u4()));
-
-            const auto& LLSSTTstrengths = [&]() -> const auto&
-            {
-              if constexpr (std::is_same_v<TensorType,
-                                           MultiShellTensor_ShareGammas_phys>)
-                return tensor.Omegas_LLSSTTstrengths()[orig_idx].second;
-              else
-                return tensor.LLSSTTstrengths();
-            }();
-
-            const uint32_t first = static_cast<uint32_t>(w_cache.items.size());
-            for (const auto& [kmax, LL, zmax, SS, TT, strengths] :
-                 LLSSTTstrengths)
-            {
-              const uint32_t c_id = w_cache.get_component(
-                  bra_irr, ket_irr, irr,
-                  static_cast<size_t>(kmax), LL, static_cast<size_t>(zmax),
-                  SS, TT, rhomax, etamax, bra_lbl_id, ket_lbl_id,
-                  bra_labels, bra_dim, ket_labels, ket_dim,
-                  cgcJ, ket_JJ, JJ_opt, bra_JJ, ket_MMT, MMT_opt, bra_MMT,
-                  cgcs, racah9, wigU3SO3db, wigU4SU2SU2db);
-              if (c_id == WBlockCache::kEmptyComp) continue;
-
-              const double* s_ptr = nullptr;
-              if constexpr (requires { strengths->data(); })
-                s_ptr = strengths->data();
-              else
-                s_ptr = strengths.data();
-              w_cache.items.push_back({c_id, s_ptr});
-            }
-
-            const uint32_t last = static_cast<uint32_t>(w_cache.items.size());
-            if (last > first)
-            {
-              b_id = static_cast<uint32_t>(w_cache.branch_items.size());
-              w_cache.branch_items.emplace_back(first, last);
-            }
-            else
-            {
-              b_id = WBlockCache::kEmptyBranch;
-            }
-            w_cache.branch_map.emplace(bkey, b_id);
-          }
-
-          if (b_id != WBlockCache::kEmptyBranch)
-            uT_view.active_branches.push_back({static_cast<uint32_t>(b), b_id});
-        }
-      }
-#ifdef SAM_ME_STATS
       w_cache.stats.active += uT_view.active_branches.size();
 #endif
-
-      if (uT_view.active_branches.empty()) continue;
 
       StreamCtx sctx{&w_cache, uT_view.active_branches.data()};
       const UnifiedShareGammas::SingleRmeBinding rme_binding{

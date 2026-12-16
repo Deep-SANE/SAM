@@ -962,6 +962,7 @@ namespace U3xU4
                   min_first_shell = std::min(
                       min_first_shell, tensor_shell_info.first_shell[tid]);
 
+                iu.invalidate_run();
                 rme_scratch.gamma_run.invalidate();
                 for (uint32_t bi = bh.bg_beg; bi < bh.bg_end; ++bi)
                 {
@@ -981,7 +982,8 @@ namespace U3xU4
                   {
                     const uint32_t ket_id = ket_irrep_ids[ki];
                     kets_irreps.fill(ket_id, ket);
-                    const auto& [ubra, uket] = iu.unify(bra, ket);
+                    const auto& [ubra, uket] =
+                        iu.unify_in_run(bra, ket, h, bra_id);
                     const uint8_t max_first_shell =
                         compute_max_first_shell(ubra, uket);
                     if (min_first_shell > max_first_shell) continue;
@@ -1477,6 +1479,7 @@ namespace U3xU4
           }
           group_buf.reset(total_grp_rows);
           cached_bra_id = static_cast<size_t>(-1);
+          iu.invalidate_run();
           rme_scratch.gamma_run.invalidate();
 
           for (size_t ci = ci_beg; ci < ci_end; ++ci)
@@ -1512,7 +1515,8 @@ namespace U3xU4
             const size_t ket_dim = ket_labels.back()[5] +
                                    ket_labels.back()[0] * ket_labels.back()[2];
 
-            const auto& [ubra, uket] = iu.unify(bra, ket);
+            const auto& [ubra, uket] =
+                iu.unify_in_run(bra, ket, connected_tensors_id, bra_id);
             const uint8_t max_first_shell = compute_max_first_shell(ubra, uket);
             const auto& ket_irr = ubra.omega.empty() ? uket.gamma[0].u3u4()
                                                      : uket.omega.back().u3u4();
@@ -1521,17 +1525,18 @@ namespace U3xU4
 
             const size_t R = bra_amax * bra_dim;
             const size_t C = ket_amax * ket_dim;
-            MEs.assign(R * C, 0.0);
+            if (MEs.size() < R * C) MEs.resize(R * C);
 
-            accumulate_pair_tensors(
-                tensors, tensors2, tensor_shell_info, max_first_shell, ubra,
-                uket, bra_irr, ket_irr, bras_label_ids[bra_id],
-                kets_label_ids[ket_id], bra_labels, bra_amax, bra_dim,
-                ket_labels, ket_amax, ket_dim, cgcJ, kets_JJ, JJ_opt, bras_JJ,
-                kets_MMT, MMT_opt, bras_MMT, gelfand_labels, RMEdb, cgcs,
-                racah9, wigU3SO3db, wigU4SU2SU2db, uT_view, single_rme_cache,
-                rme_scratch, w_cache, MEs.data(),
-                /*lazy_zero_me=*/false, connected_tensors_id);
+            if (!accumulate_pair_tensors(
+                    tensors, tensors2, tensor_shell_info, max_first_shell, ubra,
+                    uket, bra_irr, ket_irr, bras_label_ids[bra_id],
+                    kets_label_ids[ket_id], bra_labels, bra_amax, bra_dim,
+                    ket_labels, ket_amax, ket_dim, cgcJ, kets_JJ, JJ_opt,
+                    bras_JJ, kets_MMT, MMT_opt, bras_MMT, gelfand_labels, RMEdb,
+                    cgcs, racah9, wigU3SO3db, wigU4SU2SU2db, uT_view,
+                    single_rme_cache, rme_scratch, w_cache, MEs.data(),
+                    /*lazy_zero_me=*/true, connected_tensors_id))
+              continue;
 
             for (size_t i = 0; i < R; ++i)
             {

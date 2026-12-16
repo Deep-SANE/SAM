@@ -919,10 +919,23 @@ namespace U3xU4
   // spectator-shell mismatch filter, O(1) memoized shell coupling) and compute
   // (early Pass-3 rejection, zero-sort prefix-sharing branch order, and W
   // pre-filtering).
+  // Compact per-tensor metadata kept across compute for cache-friendly Pass 1
+  // and Pass 3 unification without dereferencing tensor.Gammas().
+  struct TensorUnifyMeta
+  {
+    uint32_t shell_mask = 0;   // bitmask of active shells (< 32)
+    uint8_t first_shell = 255; // Gammas()[0].shell()
+    uint8_t ng = 0;            // Gammas().size()
+    uint8_t g0[5] = {};        // Gammas()[0] {lam, mu, P1, P2, P3}
+    uint8_t pad = 0;
+  };
+  static_assert(sizeof(TensorUnifyMeta) == 12);
+
   struct TensorShellInfo
   {
     std::vector<uint32_t> shell_mask;
     std::vector<uint8_t> first_shell;
+    std::vector<TensorUnifyMeta> unify_meta;
     std::vector<uint32_t> branch_offset; // size = tensors.size() + 1
     std::vector<uint32_t> branch_perm;   // sorted orig_idx per tensor
     std::vector<uint32_t> branch_amax;   // alphamax indexed by offset + orig_idx
@@ -998,6 +1011,7 @@ namespace U3xU4
     {
       std::vector<uint32_t>().swap(shell_mask);
       std::vector<uint8_t>().swap(first_shell);
+      std::vector<TensorUnifyMeta>().swap(unify_meta);
       std::vector<uint32_t>().swap(branch_offset);
       std::vector<uint32_t>().swap(branch_perm);
       std::vector<uint32_t>().swap(branch_amax);
@@ -1019,6 +1033,7 @@ namespace U3xU4
     const size_t n_tensors = tensors.size();
     info.shell_mask.resize(n_tensors, 0);
     info.first_shell.resize(n_tensors, 255);
+    info.unify_meta.resize(n_tensors);
     info.branch_offset.resize(n_tensors + 1, 0);
     info.sst_id_offset.resize(n_tensors + 1, 0);
     info.active_shell_offset.resize(n_tensors + 1, 0);
@@ -1091,7 +1106,21 @@ namespace U3xU4
       }
       info.shell_mask[i] = mask;
       if (!gammas.empty())
-        info.first_shell[i] = static_cast<uint8_t>(gammas[0].shell());
+      {
+        const uint8_t fsh = static_cast<uint8_t>(gammas[0].shell());
+        info.first_shell[i] = fsh;
+        assert(gammas.size() <= 32);
+        auto& um = info.unify_meta[i];
+        um.shell_mask = mask;
+        um.first_shell = fsh;
+        um.ng = static_cast<uint8_t>(gammas.size());
+        const auto& g0 = gammas[0];
+        um.g0[0] = static_cast<uint8_t>(g0.u3().lam());
+        um.g0[1] = static_cast<uint8_t>(g0.u3().mu());
+        um.g0[2] = static_cast<uint8_t>(g0.u4().P1());
+        um.g0[3] = static_cast<uint8_t>(g0.u4().P2());
+        um.g0[4] = static_cast<uint8_t>(g0.u4().P3());
+      }
 
       // Pack up to 4 nonzero (shell, dA) diffs in ascending shell order.
       // Active shells with net dA == 0 are intentionally omitted from the key

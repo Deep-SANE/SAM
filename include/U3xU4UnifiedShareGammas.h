@@ -26,6 +26,7 @@
 //   - all vectors live inside a reusable thread-local instance so capacities
 //     stabilize after the first few calls (zero heap churn).
 
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cstddef>
@@ -234,9 +235,10 @@ namespace U3xU4
     }
   };
 
-  // Per-thread cache of single-shell RME views, zero-shell status, and
-  // uncoupling phase reused across consecutive (bra_id, ket_id) pairs sharing
-  // identical (bra.gamma, ket.gamma) and tensors2 slice (same tset_id).
+  // Per-thread cache of single-shell RME views, zero-shell status, uncoupling
+  // phase, and block-local LiveSpan handles reused across consecutive
+  // (bra_id, ket_id) pairs sharing identical (bra.gamma, ket.gamma) and
+  // tensors2 slice (same tset_id).
   // Every cached data pointer is either static (kOne, kSqrt2, kVacAnn1,
   // identity_matrix_ptr), run-local (vac_ann2), or pointer-stable in RME_db.
   struct GammaRunCache
@@ -244,6 +246,7 @@ namespace U3xU4
     static constexpr uint8_t kUnknown = 0;
     static constexpr uint8_t kValid   = 1;
     static constexpr uint8_t kZero    = 2;
+    static constexpr uint32_t kUncachedLive = std::numeric_limits<uint32_t>::max();
 
     uint32_t cur_run_id = std::numeric_limits<uint32_t>::max();
     size_t n_shells = 0;
@@ -253,9 +256,19 @@ namespace U3xU4
     std::vector<double> vac_ann2;        // per-shell scalar for (A_f=0, A_i=2)
     std::vector<uint8_t> vac_ann2_ready; // size = n_shells
 
+    // Cached WBlockCache LiveSpan per tensor in tensors2, validated against
+    // (bra_lbl_id, ket_lbl_id, small_pq, w_cache epoch).
+    uint32_t live_bra_lbl = std::numeric_limits<uint32_t>::max();
+    uint32_t live_ket_lbl = std::numeric_limits<uint32_t>::max();
+    uint64_t live_epoch = 0;
+    bool live_small_pq = false;
+    std::vector<uint32_t> live_off;      // size = tensors2.size()
+    std::vector<uint32_t> live_cnt;      // size = tensors2.size(), kUncachedLive
+
     void invalidate() noexcept
     {
       cur_run_id = std::numeric_limits<uint32_t>::max();
+      live_epoch = 0;
     }
 
     void begin_run(uint32_t run_id, size_t n_tensors2, size_t ns)
@@ -270,6 +283,23 @@ namespace U3xU4
       if (views.size() < need_views) views.resize(need_views);
       vac_ann2_ready.assign(ns, 0);
       if (vac_ann2.size() < ns) vac_ann2.resize(ns);
+      // Force sync_live() to reset live_cnt once (avoiding double-assign).
+      live_epoch = 0;
+    }
+
+    void sync_live(size_t n_tensors2, uint32_t bra_lbl, uint32_t ket_lbl,
+                   bool small_pq, uint64_t epoch)
+    {
+      if (live_epoch == epoch && live_bra_lbl == bra_lbl &&
+          live_ket_lbl == ket_lbl && live_small_pq == small_pq &&
+          live_cnt.size() == n_tensors2)
+        return;
+      live_bra_lbl = bra_lbl;
+      live_ket_lbl = ket_lbl;
+      live_small_pq = small_pq;
+      live_epoch = epoch;
+      if (live_off.size() < n_tensors2) live_off.resize(n_tensors2);
+      live_cnt.assign(n_tensors2, kUncachedLive);
     }
 
     void maybe_shrink()
@@ -279,7 +309,10 @@ namespace U3xU4
         std::vector<RmeStepView>{}.swap(views);
         std::vector<uint8_t>{}.swap(state);
         std::vector<int8_t>{}.swap(phases);
+        std::vector<uint32_t>{}.swap(live_off);
+        std::vector<uint32_t>{}.swap(live_cnt);
         cur_run_id = std::numeric_limits<uint32_t>::max();
+        live_epoch = 0;
       }
     }
 
@@ -290,7 +323,10 @@ namespace U3xU4
       std::vector<RmeStepView>{}.swap(views);
       std::vector<double>{}.swap(vac_ann2);
       std::vector<uint8_t>{}.swap(vac_ann2_ready);
+      std::vector<uint32_t>{}.swap(live_off);
+      std::vector<uint32_t>{}.swap(live_cnt);
       cur_run_id = std::numeric_limits<uint32_t>::max();
+      live_epoch = 0;
       n_shells = 0;
     }
   };
@@ -367,6 +403,25 @@ namespace U3xU4
     uint32_t surviving_pos; // index into surviving_omega_idx / branch_rho_acbd
     uint32_t w_id;          // caller payload (e.g., WBlockCache entry index)
   };
+
+  // Self-contained 32-byte block-local pre-validated branch entry cached once
+  // per (term_bra, term_ket) block for (tensor_id, bra_lbl_id, ket_lbl_id):
+  // terminal (rhomax, etamax) > 0 and non-empty WBlockCache handle are already
+  // verified, and up to 3 Omega (lam, mu, P1, P2, P3) irreps + subtree skip
+  // indices are stored inline so unify_live() Pass 4 streams sequentially
+  // without dereferencing tensor.Omegas_LLSSTTstrengths() or omega_pool_.
+  struct LiveBranch
+  {
+    uint32_t orig_idx;  // index into tensor.Omegas_LLSSTTstrengths() (0 for phys)
+    uint32_t handle;    // w_id (small-pq) or b_id (large-pq)
+    uint16_t rhomax;    // u3::Rho(ket_irr, terminal_irrep(orig_idx), bra_irr) > 0
+    uint16_t etamax;    // u4::Eta(ket_irr, terminal_irrep(orig_idx), bra_irr) > 0
+    uint16_t skip[2];   // next k' > k in span where om[0] (skip[0]) or
+                        // om[0..1] (skip[1]) differs (exact when n_live <= 65535)
+    uint8_t om[3][5];   // packed {lam, mu, P1, P2, P3} for Omega[0..min(n_om,3)-1]
+    uint8_t n_om;       // Omega.size() (<= 3 => inline om[] is complete)
+  };
+  static_assert(sizeof(LiveBranch) == 32);
 
   struct UnifiedShareGammas
   {
@@ -508,6 +563,30 @@ namespace U3xU4
                const ManyNucleonBasis::Irrep& ket,
                bool prevalidated = false,
                const uint32_t* branch_perm = nullptr);
+
+    // Pre-filtered unification against self-contained block-local LiveBranch
+    // entries (sorted by branch_perm, with terminal rhomax/etamax > 0, inline
+    // Omega irreps + skip targets, and non-empty WBlockCache handles).
+    // When `shell_mask != 0`, `g0_irrep != nullptr`, and `ubra_shells != nullptr`,
+    // Pass 1, Pass 3, and Pass 4 (for ng <= 4) avoid dereferencing tensor.Gammas()
+    // and tensor.Omegas_LLSSTTstrengths() completely.
+    bool unify_live(const MultiShellTensor_ShareGammas_phys& T,
+                    const ManyNucleonBasis::Irrep& bra,
+                    const ManyNucleonBasis::Irrep& ket,
+                    std::span<const LiveBranch> live_branches,
+                    bool first_shell_checked = true,
+                    uint32_t shell_mask = 0,
+                    const uint8_t* g0_irrep = nullptr,
+                    const uint8_t* ubra_shells = nullptr);
+
+    bool unify_live(const MultiShellTensor_phys& T,
+                    const ManyNucleonBasis::Irrep& bra,
+                    const ManyNucleonBasis::Irrep& ket,
+                    std::span<const LiveBranch> live_branches,
+                    bool first_shell_checked = true,
+                    uint32_t shell_mask = 0,
+                    const uint8_t* g0_irrep = nullptr,
+                    const uint8_t* ubra_shells = nullptr);
 
     using BranchCallback = void (*)(void* ctx, size_t active_idx,
                                     const RmeStepBuf& fin, int8_t phase);
