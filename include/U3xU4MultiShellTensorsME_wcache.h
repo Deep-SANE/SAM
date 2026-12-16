@@ -1342,7 +1342,6 @@ namespace U3xU4
                              uint32_t c_id, const double* strengths)
     {
       const CEntry& C = c_entries[c_id];
-      assert(fin.rho == C.rhomax && fin.eta == C.etamax);
       const size_t M = fin.af * fin.ai;
       const size_t a0max = fin.a0;
       const size_t re = C.rhomax * C.etamax;
@@ -1904,10 +1903,8 @@ namespace U3xU4
         }
         WBlockCache& wc = *ctx->w_cache;
         const WEntry& W = wc.w_entries[ctx->active[active_idx].w_id];
-        assert(fin.a0 * fin.rho * fin.eta == W.K);
         if (spec_map == nullptr)
         {
-          assert(fin.af == ctx->bra_amax && fin.ai == ctx->ket_amax);
           wc.accumulate_block<true>(
               fin.data.data(), W.K,
               wc.w_cols_pool.data() + W.col_off,

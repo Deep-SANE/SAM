@@ -149,6 +149,7 @@ namespace U3xU4::rme_detail
   {
     static constexpr size_t kSpikeDoubles = 512 * 1024; // 4 MiB per buffer
     std::vector<double> b0, b1, b2, b3;
+    bool spiked = false;
 
     void maybe_shrink()
     {
@@ -156,6 +157,7 @@ namespace U3xU4::rme_detail
       if (b1.capacity() > kSpikeDoubles) std::vector<double>{}.swap(b1);
       if (b2.capacity() > kSpikeDoubles) std::vector<double>{}.swap(b2);
       if (b3.capacity() > kSpikeDoubles) std::vector<double>{}.swap(b3);
+      spiked = false;
     }
 
     void clear()
@@ -164,6 +166,7 @@ namespace U3xU4::rme_detail
       std::vector<double>{}.swap(b1);
       std::vector<double>{}.swap(b2);
       std::vector<double>{}.swap(b3);
+      spiked = false;
     }
   };
 
@@ -172,6 +175,18 @@ namespace U3xU4::rme_detail
   inline double* ensure_buf(std::vector<double>& v, size_t n)
   {
     if (v.size() < n) v.resize(n);
+    return v.data();
+  }
+
+  inline double* ensure_buf(std::vector<double>& v, size_t n,
+                            RmeContractWorkspace& ws)
+  {
+    if (v.size() < n)
+    {
+      v.resize(n);
+      if (v.capacity() > RmeContractWorkspace::kSpikeDoubles) [[unlikely]]
+        ws.spiked = true;
+    }
     return v.data();
   }
 
@@ -185,10 +200,10 @@ namespace U3xU4::rme_detail
       const double* U, size_t pre_max, size_t post_max, size_t nU,
       RmeContractWorkspace& ws)
   {
-    double* C = ensure_buf(ws.b1, mS * nU);
+    double* C = ensure_buf(ws.b1, mS * nU, ws);
     if (mS * kS * nU >= 128 && mS >= 2 && nU >= 2)
     {
-      double* u_p = ensure_buf(ws.b0, kS * nU);
+      double* u_p = ensure_buf(ws.b0, kS * nU, ws);
       for (size_t p = 0; p < pre_max; ++p)
       {
         const double* src_p = U + p * (kS * post_max);
@@ -231,25 +246,30 @@ namespace U3xU4::rme_detail
       const double* U4, size_t e_pre_max, size_t etaACBDmax, size_t nU4,
       RmeContractWorkspace& ws)
   {
-    double* u4_p = ensure_buf(ws.b0, eS_max * nU4);
-    for (size_t ep = 0; ep < e_pre_max; ++ep)
+    const double* u4_p_ptr = U4;
+    if (e_pre_max > 1)
     {
-      const double* src_ep = U4 + ep * (eS_max * etaACBDmax);
-      for (size_t eS = 0; eS < eS_max; ++eS)
-        std::memcpy(u4_p + eS * nU4 + ep * etaACBDmax,
-                    src_ep + eS * etaACBDmax,
-                    etaACBDmax * sizeof(double));
+      double* u4_p = ensure_buf(ws.b0, eS_max * nU4, ws);
+      for (size_t ep = 0; ep < e_pre_max; ++ep)
+      {
+        const double* src_ep = U4 + ep * (eS_max * etaACBDmax);
+        for (size_t eS = 0; eS < eS_max; ++eS)
+          std::memcpy(u4_p + eS * nU4 + ep * etaACBDmax,
+                      src_ep + eS * etaACBDmax,
+                      etaACBDmax * sizeof(double));
+      }
+      u4_p_ptr = u4_p;
     }
 
     // T1[(mS * rS), nU4] = S[(mS * rS), eS] * u4_p[eS, nU4]
-    double* t1 = ensure_buf(ws.b2, mS * rS_max * nU4);
-    matmul_rm(S_ptr, u4_p, t1, mS * rS_max, eS_max, nU4);
+    double* t1 = ensure_buf(ws.b2, mS * rS_max * nU4, ws);
+    matmul_rm(S_ptr, u4_p_ptr, t1, mS * rS_max, eS_max, nU4);
 
     // Permute T1[mS, rS, nU4] -> T1p[(mS * nU4), rS]
     const double* t1p_ptr = t1;
     if (rS_max > 1 && nU4 > 1)
     {
-      double* t1p = ensure_buf(ws.b3, mS * nU4 * rS_max);
+      double* t1p = ensure_buf(ws.b3, mS * nU4 * rS_max, ws);
       for (size_t im = 0; im < mS; ++im)
         for (size_t rS = 0; rS < rS_max; ++rS)
         {
@@ -261,19 +281,24 @@ namespace U3xU4::rme_detail
       t1p_ptr = t1p;
     }
 
-    double* u3_p = ensure_buf(ws.b0, rS_max * nU3);
-    for (size_t rp = 0; rp < r_pre_max; ++rp)
+    const double* u3_p_ptr = U3;
+    if (r_pre_max > 1)
     {
-      const double* src_rp = U3 + rp * (rS_max * rhoACBDmax);
-      for (size_t rS = 0; rS < rS_max; ++rS)
-        std::memcpy(u3_p + rS * nU3 + rp * rhoACBDmax,
-                    src_rp + rS * rhoACBDmax,
-                    rhoACBDmax * sizeof(double));
+      double* u3_p = ensure_buf(ws.b0, rS_max * nU3, ws);
+      for (size_t rp = 0; rp < r_pre_max; ++rp)
+      {
+        const double* src_rp = U3 + rp * (rS_max * rhoACBDmax);
+        for (size_t rS = 0; rS < rS_max; ++rS)
+          std::memcpy(u3_p + rS * nU3 + rp * rhoACBDmax,
+                      src_rp + rS * rhoACBDmax,
+                      rhoACBDmax * sizeof(double));
+      }
+      u3_p_ptr = u3_p;
     }
 
     // C[(mS * nU4), nU3] = T1p[(mS * nU4), rS] * u3_p[rS, nU3]
-    double* c_buf = ensure_buf(ws.b1, mS * nU4 * nU3);
-    matmul_rm(t1p_ptr, u3_p, c_buf, mS * nU4, rS_max, nU3);
+    double* c_buf = ensure_buf(ws.b1, mS * nU4 * nU3, ws);
+    matmul_rm(t1p_ptr, u3_p_ptr, c_buf, mS * nU4, rS_max, nU3);
     return c_buf;
   }
 
@@ -300,10 +325,14 @@ namespace U3xU4::rme_detail
     out.a0 = a0_out;
     out.rho = rhoACBDmax;
     out.eta = etaACBDmax;
-    double* dst = ensure_buf(out.data, n);
+    double* dst = ensure_buf(out.data, n, ws);
 
     const double* L_ptr = L.data;
     const double* R_ptr = R.data;
+
+    // True iff all 12 outer indices (aLf..aR0, rAC..eABCD) have extent 1,
+    // so dst has flat layout (rhoACBDmax, etaACBDmax).
+    const bool simple_outer = (af_out == 1 && ai_out == 1 && a0_out == 1);
 
     // Path 1: pure scalar 1x1x1x1 step.
     if (n == 1 && rhoABmax == 1 && rhoCDmax == 1 &&
@@ -313,9 +342,32 @@ namespace U3xU4::rme_detail
       return;
     }
 
-    // Path 2: multiplicity-1 outer product (~75% of all steps).
+    // Path 2: multiplicity-1 outer product.
     if (rhoABmax == 1 && rhoCDmax == 1 && etaABmax == 1 && etaCDmax == 1)
     {
+      if (simple_outer)
+      {
+        const double vLR = L_ptr[0] * R_ptr[0];
+        if (etaACBDmax == 1)
+        {
+          const double s = vLR * U4[0];
+          for (size_t r = 0; r < rhoACBDmax; ++r) dst[r] = s * U3[r];
+        }
+        else if (rhoACBDmax == 1)
+        {
+          const double s = vLR * U3[0];
+          for (size_t e = 0; e < etaACBDmax; ++e) dst[e] = s * U4[e];
+        }
+        else
+        {
+          for (size_t r = 0; r < rhoACBDmax; ++r)
+          {
+            const double v3 = vLR * U3[r];
+            for (size_t e = 0; e < etaACBDmax; ++e) *dst++ = v3 * U4[e];
+          }
+        }
+        return;
+      }
       for (size_t aLf = 0; aLf < aLf_max; ++aLf)
         for (size_t aRf = 0; aRf < aRf_max; ++aRf)
           for (size_t rABCD = 0; rABCD < rhoABCDmax; ++rABCD)
@@ -369,11 +421,41 @@ namespace U3xU4::rme_detail
       // leaving U4 as an outer-product factor (no u4_p copy / transpose).
       if (etaABmax == 1)
       {
-        if (n == 1 && mL == 1 && mR == 1)
+        if (simple_outer)
         {
-          double s = 0.0;
-          for (size_t k = 0; k < rhoABmax; ++k) s += L_ptr[k] * U3[k];
-          dst[0] = s * R_ptr[0] * U4[0];
+          const double vR = R_ptr[0];
+          if (rhoACBDmax == 1)
+          {
+            double s = 0.0;
+            for (size_t k = 0; k < rhoABmax; ++k) s += L_ptr[k] * U3[k];
+            const double v3 = s * vR;
+            for (size_t e = 0; e < etaACBDmax; ++e) dst[e] = v3 * U4[e];
+            return;
+          }
+          double c3_stack[64];
+          double* c3 = (rhoACBDmax <= 64) ? c3_stack
+                                          : ensure_buf(ws.b1, rhoACBDmax, ws);
+          const double l0 = L_ptr[0];
+          for (size_t r = 0; r < rhoACBDmax; ++r) c3[r] = l0 * U3[r];
+          for (size_t k = 1; k < rhoABmax; ++k)
+          {
+            const double lk = L_ptr[k];
+            const double* u3k = U3 + k * rhoACBDmax;
+            for (size_t r = 0; r < rhoACBDmax; ++r) c3[r] += lk * u3k[r];
+          }
+          if (etaACBDmax == 1)
+          {
+            const double s = vR * U4[0];
+            for (size_t r = 0; r < rhoACBDmax; ++r) dst[r] = s * c3[r];
+          }
+          else
+          {
+            for (size_t r = 0; r < rhoACBDmax; ++r)
+            {
+              const double v3 = vR * c3[r];
+              for (size_t e = 0; e < etaACBDmax; ++e) *dst++ = v3 * U4[e];
+            }
+          }
           return;
         }
         const double* C3 = contract_one_axis(
@@ -420,11 +502,41 @@ namespace U3xU4::rme_detail
       // Pure SU(4) multiplicity on L (rhoAB == 1): contract L with U4 only.
       if (rhoABmax == 1)
       {
-        if (n == 1 && mL == 1 && mR == 1)
+        if (simple_outer)
         {
-          double s = 0.0;
-          for (size_t k = 0; k < etaABmax; ++k) s += L_ptr[k] * U4[k];
-          dst[0] = s * R_ptr[0] * U3[0];
+          const double vR = R_ptr[0];
+          if (etaACBDmax == 1)
+          {
+            double s = 0.0;
+            for (size_t k = 0; k < etaABmax; ++k) s += L_ptr[k] * U4[k];
+            const double v4 = s * vR;
+            for (size_t r = 0; r < rhoACBDmax; ++r) dst[r] = v4 * U3[r];
+            return;
+          }
+          double c4_stack[64];
+          double* c4 = (etaACBDmax <= 64) ? c4_stack
+                                          : ensure_buf(ws.b1, etaACBDmax, ws);
+          const double l0 = L_ptr[0];
+          for (size_t e = 0; e < etaACBDmax; ++e) c4[e] = l0 * U4[e];
+          for (size_t k = 1; k < etaABmax; ++k)
+          {
+            const double lk = L_ptr[k];
+            const double* u4k = U4 + k * etaACBDmax;
+            for (size_t e = 0; e < etaACBDmax; ++e) c4[e] += lk * u4k[e];
+          }
+          if (rhoACBDmax == 1)
+          {
+            const double s = vR * U3[0];
+            for (size_t e = 0; e < etaACBDmax; ++e) dst[e] = s * c4[e];
+          }
+          else
+          {
+            for (size_t r = 0; r < rhoACBDmax; ++r)
+            {
+              const double v3 = vR * U3[r];
+              for (size_t e = 0; e < etaACBDmax; ++e) *dst++ = v3 * c4[e];
+            }
+          }
           return;
         }
         const double* C4 = contract_one_axis(
@@ -469,6 +581,53 @@ namespace U3xU4::rme_detail
       }
 
       // Both rhoAB > 1 and etaAB > 1: full 2-step Tucker contraction.
+      if (simple_outer)
+      {
+        const double vR = R_ptr[0];
+        if (n == 1)
+        {
+          double total = 0.0;
+          for (size_t rAB = 0; rAB < rhoABmax; ++rAB)
+          {
+            const double* lr = L_ptr + rAB * etaABmax;
+            double s = 0.0;
+            for (size_t eAB = 0; eAB < etaABmax; ++eAB) s += lr[eAB] * U4[eAB];
+            total += U3[rAB] * s;
+          }
+          dst[0] = vR * total;
+          return;
+        }
+        double t1_stack[64];
+        const size_t t1_len = rhoABmax * etaACBDmax;
+        double* t1 = (t1_len <= 64) ? t1_stack : ensure_buf(ws.b2, t1_len, ws);
+        matmul_rm(L_ptr, U4, t1, rhoABmax, etaABmax, etaACBDmax);
+        if (rhoACBDmax * rhoABmax * etaACBDmax >= 128 &&
+            rhoACBDmax >= 2 && etaACBDmax >= 2)
+        {
+          RowMatMap(dst, static_cast<Eigen::Index>(rhoACBDmax),
+                    static_cast<Eigen::Index>(etaACBDmax)).noalias() =
+              (vR * ConstRowMatMap(U3, static_cast<Eigen::Index>(rhoABmax),
+                                   static_cast<Eigen::Index>(rhoACBDmax))
+                        .transpose()) *
+              ConstRowMatMap(t1, static_cast<Eigen::Index>(rhoABmax),
+                             static_cast<Eigen::Index>(etaACBDmax));
+          return;
+        }
+        for (size_t r = 0; r < rhoACBDmax; ++r)
+        {
+          double* dst_r = dst + r * etaACBDmax;
+          const double u0 = vR * U3[r];
+          for (size_t e = 0; e < etaACBDmax; ++e) dst_r[e] = u0 * t1[e];
+          for (size_t rAB = 1; rAB < rhoABmax; ++rAB)
+          {
+            const double uk = vR * U3[rAB * rhoACBDmax + r];
+            const double* t1k = t1 + rAB * etaACBDmax;
+            for (size_t e = 0; e < etaACBDmax; ++e) dst_r[e] += uk * t1k[e];
+          }
+        }
+        return;
+      }
+
       const double* c_buf = tucker_contract_one_side(
           L_ptr, mL, rhoABmax, etaABmax,
           U3, r_pre_max, rhoACBDmax, nU3,
@@ -660,7 +819,7 @@ namespace U3xU4::rme_detail
     }
 
     // Path 4: general 4-cycle contraction (3-GEMM factorization, 4 aliased bufs).
-    double* u3_p = ensure_buf(ws.b0, rhoABmax * nU3 * rhoCDmax);
+    double* u3_p = ensure_buf(ws.b0, rhoABmax * nU3 * rhoCDmax, ws);
     for (size_t rp = 0; rp < r_pre_max; ++rp)
     {
       const double* src_rp = U3 + rp * (rhoABmax * rhoCDmax * rhoACBDmax);
@@ -680,7 +839,7 @@ namespace U3xU4::rme_detail
     const double* lp_ptr = L_ptr;
     if (rhoABmax > 1 && etaABmax > 1)
     {
-      double* lp = ensure_buf(ws.b1, mL * etaABmax * rhoABmax);
+      double* lp = ensure_buf(ws.b1, mL * etaABmax * rhoABmax, ws);
       for (size_t il = 0; il < mL; ++il)
         for (size_t rAB = 0; rAB < rhoABmax; ++rAB)
         {
@@ -694,14 +853,14 @@ namespace U3xU4::rme_detail
 
     // GEMM 1: A[(mL * etaAB), (nU3 * rhoCD)] = L_p * U3_p  (u3_p, lp dead after)
     const size_t nU3_rCD = nU3 * rhoCDmax;
-    double* t1 = ensure_buf(ws.b2, mL * etaABmax * nU3_rCD);
+    double* t1 = ensure_buf(ws.b2, mL * etaABmax * nU3_rCD, ws);
     matmul_rm(lp_ptr, u3_p, t1, mL * etaABmax, rhoABmax, nU3_rCD);
 
     const size_t K = etaABmax * rhoCDmax;
     const double* ap_ptr = t1;
     if (etaABmax > 1 && nU3 > 1)
     {
-      double* ap = ensure_buf(ws.b3, mL * nU3 * K);
+      double* ap = ensure_buf(ws.b3, mL * nU3 * K, ws);
       for (size_t il = 0; il < mL; ++il)
         for (size_t eAB = 0; eAB < etaABmax; ++eAB)
         {
@@ -717,7 +876,7 @@ namespace U3xU4::rme_detail
     // GEMM 2 (zero-copy on R_ptr): B[(mR * rhoCD), (nU4 * etaAB)] = R * U4_p
     // Reuses b0 for u4_p and b1 for t2 (ap_ptr lives in b2 or b3).
     const size_t nU4_eAB = nU4 * etaABmax;
-    double* u4_p = ensure_buf(ws.b0, etaCDmax * nU4_eAB);
+    double* u4_p = ensure_buf(ws.b0, etaCDmax * nU4_eAB, ws);
     for (size_t ep = 0; ep < e_pre_max; ++ep)
     {
       const double* src_ep = U4 + ep * (etaABmax * etaCDmax * etaACBDmax);
@@ -732,11 +891,11 @@ namespace U3xU4::rme_detail
         }
     }
 
-    double* t2 = ensure_buf(ws.b1, mR * rhoCDmax * nU4_eAB);
+    double* t2 = ensure_buf(ws.b1, mR * rhoCDmax * nU4_eAB, ws);
     matmul_rm(R_ptr, u4_p, t2, mR * rhoCDmax, etaCDmax, nU4_eAB);
 
     // Permute t2 (b1) -> bp (b0); t2 dead after.
-    double* bp = ensure_buf(ws.b0, mR * nU4 * K);
+    double* bp = ensure_buf(ws.b0, mR * nU4 * K, ws);
     for (size_t ir = 0; ir < mR; ++ir)
       for (size_t rCD = 0; rCD < rhoCDmax; ++rCD)
       {
@@ -753,7 +912,7 @@ namespace U3xU4::rme_detail
     // GEMM 3: C[(mL * nU3), (mR * nU4)] = A_p (b2/b3) * B_p (b0)^T -> C (b1)
     const size_t rows = mL * nU3;
     const size_t cols = mR * nU4;
-    double* c_buf = ensure_buf(ws.b1, rows * cols);
+    double* c_buf = ensure_buf(ws.b1, rows * cols, ws);
     matmul_rm_bt(ap_ptr, bp, c_buf, rows, K, cols);
 
     for (size_t aLf = 0; aLf < aLf_max; ++aLf)

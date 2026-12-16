@@ -1117,7 +1117,7 @@ namespace U3xU4
           if (sv.is_zero())
           {
             if (run_state != nullptr) *run_state = GammaRunCache::kZero;
-            sc.maybe_shrink();
+            if (ws.spiked) [[unlikely]] sc.maybe_shrink();
             return;
           }
           views_ptr[s] = sv;
@@ -1126,11 +1126,10 @@ namespace U3xU4
         {
           // Pointer-stable zero-copy view directly into RME_db DoubleArena.
           const RmeDataView v = RMEdb.get_view(T, f, i, labels);
-          assert(!v.empty());
           if (v.is_zero)
           {
             if (run_state != nullptr) *run_state = GammaRunCache::kZero;
-            sc.maybe_shrink();
+            if (ws.spiked) [[unlikely]] sc.maybe_shrink();
             return;
           }
           views_ptr[s] = {v.data,
@@ -1153,7 +1152,6 @@ namespace U3xU4
       for (size_t s = first_active + 1; s < n_shells; ++s)
       {
         if (!is_identity_shell(s)) continue;
-        assert(bra.gamma[s] == ket.gamma[s]);
         views_ptr[s] = kScalarOneView;
       }
 
@@ -1177,23 +1175,20 @@ namespace U3xU4
       for (size_t s = 0; s < first_active; ++s) P_lead *= bra.gamma[s].alphamax();
       for (size_t i = 0; i + 1 < first_active; ++i)
       {
-        assert(bra.omega[i].rhomax() == ket.omega[i].rhomax());
-        assert(bra.omega[i].etamax() == ket.omega[i].etamax());
         P_lead *= static_cast<size_t>(bra.omega[i].rhomax()) *
                   static_cast<size_t>(bra.omega[i].etamax());
       }
     }
     size_t D_spec = P_lead;
+    const int16_t* const gi_ptr = gamma_idx.data();
+    const uint16_t* const ap_ptr = active_prefix.data();
     for (size_t s = first_active + 1; s < n_shells; ++s)
     {
-      if (is_identity_shell(s))
-      {
-        assert(bra.gamma[s].alphamax() == ket.gamma[s].alphamax());
+      if (gi_ptr[s] < 0)
         D_spec *= bra.gamma[s].alphamax();
-      }
     }
     const SpectatorMap* spec_map_ptr = nullptr;
-    if (D_spec > 1)
+    if (D_spec > 1) [[unlikely]]
     {
       build_spectator_map(*this, bra, ket, P_lead, D_spec, sc.spec_map);
       spec_map_ptr = &sc.spec_map;
@@ -1213,7 +1208,7 @@ namespace U3xU4
       p0.rho = s0_view.rho;
       p0.eta = s0_view.eta;
       const size_t n0 = s0_view.len();
-      double* d0 = rme_detail::ensure_buf(p0.data, n0);
+      double* d0 = rme_detail::ensure_buf(p0.data, n0, ws);
       if (n0 > 0) std::memcpy(d0, s0_view.data, n0 * sizeof(double));
     }
 
@@ -1243,7 +1238,38 @@ namespace U3xU4
       });
     }
 
+    // Hoist branch-invariant shell irreps and table pointers outside the
+    // branch loop to eliminate redundant orig_omega()/gamma_u3u4() lookups.
+    const U3xU4::irrep& zero_irr = zero_irrep();
+    const auto& gammas_ref = *gammas_ptr;
+    const U3xU4::irrep& G0_irr = gammas_ref[0].u3u4();
+    const U3xU4::irrep& B0_irr =
+        (gi_ptr[0] < 0) ? zero_irr : gammas_ref[static_cast<size_t>(gi_ptr[0])].u3u4();
+
     const size_t base_start_k = (first_active == 0) ? 1 : first_active;
+    const U3xU4::irrep* D_stack[32];
+    std::vector<const U3xU4::irrep*> D_heap;
+    const U3xU4::irrep** const D_arr =
+        (n_shells <= 32) ? D_stack : (D_heap.resize(n_shells), D_heap.data());
+    for (size_t k = base_start_k; k < n_shells; ++k)
+    {
+      const int16_t gi = gi_ptr[k];
+      D_arr[k] = (gi < 0) ? &zero_irr : &gammas_ref[static_cast<size_t>(gi)].u3u4();
+    }
+
+    const auto* const branches_ptr =
+        (share_tensor != nullptr) ? share_tensor->Omegas_LLSSTTstrengths().data()
+                                  : nullptr;
+    const uint32_t* const surv_ptr = surviving_omega_idx.data();
+    const uint16_t* const base_rho_ptr = base_rho_acbd.data();
+    const uint16_t* const base_eta_ptr = base_eta_acbd.data();
+    const uint16_t* const dep_rho_ptr = rho_acbd.data();
+    const uint16_t* const dep_eta_ptr = eta_acbd.data();
+    const auto* const b_gam = bra.gamma.data();
+    const auto* const k_gam = ket.gamma.data();
+    const auto* const b_om = bra.omega.data();
+    const auto* const k_om = ket.omega.data();
+
     std::span<const U3xU4::OmegaElement> prev_omega;
     bool has_prev_omega = false;
     // Invariant when has_prev_omega: prefix_bufs[k] is valid for prev_omega
@@ -1256,14 +1282,16 @@ namespace U3xU4
     {
       const size_t active_idx = need_sort ? branch_order[idx] : idx;
       const size_t b = active[active_idx].surviving_pos;
-      const uint32_t orig_idx = surviving_omega_idx[b];
-      const std::span<const U3xU4::OmegaElement> cur_omega = orig_omega(orig_idx);
+      const uint32_t orig_idx = surv_ptr[b];
+      const std::span<const U3xU4::OmegaElement> cur_omega =
+          branches_ptr ? branches_ptr[orig_idx].first : single_omega;
 
       size_t start_k = base_start_k;
       if (has_prev_omega && n_shells > 1)
       {
         size_t diff_m = 0;
-        while (diff_m < cur_omega.size() &&
+        const size_t om_sz = cur_omega.size();
+        while (diff_m < om_sz &&
                cur_omega[diff_m].u3u4() == prev_omega[diff_m].u3u4() &&
                cur_omega[diff_m].rhomax() == prev_omega[diff_m].rhomax() &&
                cur_omega[diff_m].etamax() == prev_omega[diff_m].etamax())
@@ -1271,7 +1299,7 @@ namespace U3xU4
 
         size_t k_reuse = first_active;
         while (k_reuse + 1 < n_shells &&
-               static_cast<size_t>(active_prefix[k_reuse + 1]) <= diff_m + 1)
+               static_cast<size_t>(ap_ptr[k_reuse + 1]) <= diff_m + 1)
           ++k_reuse;
         const size_t omega_start_k = k_reuse + 1;
 
@@ -1284,6 +1312,10 @@ namespace U3xU4
         start_k = std::min(omega_start_k, prev_valid_k);
       }
 
+      const uint16_t* const br_rho = dep_rho_ptr + b * dep_stride;
+      const uint16_t* const br_eta = dep_eta_ptr + b * dep_stride;
+      const U3xU4::OmegaElement* const om_ptr = cur_omega.data();
+
       bool aborted = false;
       size_t aborted_k = n_shells;
       for (size_t k = start_k; k < n_shells; ++k)
@@ -1294,27 +1326,43 @@ namespace U3xU4
                 ? ((first_active == 0) ? views_ptr[0] : kScalarOneView)
                 : RmeStepView(prefix_bufs[k - 1]);
 
-        const U3xU4::irrep& A =
-            (k > 1) ? ket.omega[k - 2].u3u4() : ket.gamma[0].u3u4();
-        const U3xU4::irrep& B =
-            (k > 1) ? omega_u3u4(orig_idx, k - 2) : gamma_u3u4(0);
-        const U3xU4::irrep& AB =
-            (k > 1) ? bra.omega[k - 2].u3u4() : bra.gamma[0].u3u4();
+        const size_t km1 = k - 1;
+        const U3xU4::irrep& A = (k > 1) ? k_om[k - 2].u3u4() : k_gam[0].u3u4();
+        const U3xU4::irrep& AB = (k > 1) ? b_om[k - 2].u3u4() : b_gam[0].u3u4();
+        const U3xU4::irrep& B = [&]() -> const U3xU4::irrep&
+        {
+          if (k == 1) return B0_irr;
+          const uint16_t cp = ap_ptr[km1];
+          if (cp == 0) return zero_irr;
+          if (cp == 1) return G0_irr;
+          return om_ptr[static_cast<size_t>(cp - 2)].u3u4();
+        }();
 
-        const U3xU4::irrep& C = ket.gamma[k];
-        const U3xU4::irrep& D = gamma_u3u4(k);
-        const U3xU4::irrep& CD = bra.gamma[k];
+        const U3xU4::irrep& C = k_gam[k];
+        const U3xU4::irrep& D = *D_arr[k];
+        const U3xU4::irrep& CD = b_gam[k];
 
-        const U3xU4::irrep& AC = ket.omega[k - 1];
-        const U3xU4::irrep& BD = omega_u3u4(orig_idx, k - 1);
-        const U3xU4::irrep& ABCD = bra.omega[k - 1];
+        const auto& AC_el = k_om[km1];
+        const auto& ABCD_el = b_om[km1];
+        const U3xU4::irrep& AC = AC_el;
+        const U3xU4::irrep& ABCD = ABCD_el;
 
-        const int rhoACmax = ket.omega[k - 1].rhomax();
-        const int rhoBDmax = omega_rhomax(orig_idx, k - 1);
-        const int rhoABCDmax = bra.omega[k - 1].rhomax();
+        const uint16_t cc = ap_ptr[k];
+        const U3xU4::irrep& BD =
+            (cc == 0) ? zero_irr
+                      : ((cc == 1) ? G0_irr
+                                   : om_ptr[static_cast<size_t>(cc - 2)].u3u4());
+        const bool is_id_k = (gi_ptr[k] < 0);
+        const int rhoBDmax =
+            (cc <= 1 || is_id_k) ? 1 : om_ptr[static_cast<size_t>(cc - 2)].rhomax();
+
+        const int rhoACmax = AC_el.rhomax();
+        const int rhoABCDmax = ABCD_el.rhomax();
         const int rhoABmax = static_cast<int>(RMEsL.rho);
         const int rhoCDmax = static_cast<int>(RMEsR.rho);
-        const int rhoACBDmax = static_cast<int>(branch_rho_acbd(b, k - 1));
+        const int rhoACBDmax = static_cast<int>(
+            (km1 < first_dep_i) ? base_rho_ptr[km1]
+                                : br_rho[km1 - first_dep_i]);
 
         const double* u3_ptr = rme_detail::fetch_U3U9(
             u3u9_cache, A.u3(), B.u3(), C.u3(), D.u3(), AB.u3(), CD.u3(),
@@ -1327,12 +1375,15 @@ namespace U3xU4
           break;
         }
 
-        const int etaACmax = ket.omega[k - 1].etamax();
-        const int etaBDmax = omega_etamax(orig_idx, k - 1);
-        const int etaABCDmax = bra.omega[k - 1].etamax();
+        const int etaACmax = AC_el.etamax();
+        const int etaBDmax =
+            (cc <= 1 || is_id_k) ? 1 : om_ptr[static_cast<size_t>(cc - 2)].etamax();
+        const int etaABCDmax = ABCD_el.etamax();
         const int etaABmax = static_cast<int>(RMEsL.eta);
         const int etaCDmax = static_cast<int>(RMEsR.eta);
-        const int etaACBDmax = static_cast<int>(branch_eta_acbd(b, k - 1));
+        const int etaACBDmax = static_cast<int>(
+            (km1 < first_dep_i) ? base_eta_ptr[km1]
+                                : br_eta[km1 - first_dep_i]);
 
         const double* u4_ptr = rme_detail::fetch_U4U9(
             u4u9_cache, A.u4(), B.u4(), C.u4(), D.u4(), AB.u4(), CD.u4(),
@@ -1365,7 +1416,7 @@ namespace U3xU4
       on_branch(ctx, active_idx, fin, phase, spec_map_ptr);
     }
 
-    sc.maybe_shrink();
+    if (ws.spiked) [[unlikely]] sc.maybe_shrink();
   }
 
   void UnifiedShareGammas::compute_RMEs_stream(
