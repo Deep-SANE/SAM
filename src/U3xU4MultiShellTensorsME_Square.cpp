@@ -206,13 +206,6 @@ namespace U3xU4
       }
 
       // (II) Per-thread flat prep accumulators (zero per-gamma-hit mallocs).
-      struct PrepThreadBuf
-      {
-        std::vector<uint32_t> tensor_ids;
-        std::vector<uint32_t> tensor_offsets{0};
-        std::vector<std::pair<uint32_t, uint32_t>> irrep_pairs;
-        std::vector<uint32_t> pair_offsets{0};
-      };
       int max_threads = 1;
 #ifdef USE_OPENMP
       max_threads = std::max(1, omp_get_max_threads());
@@ -220,6 +213,8 @@ namespace U3xU4
       std::vector<PrepThreadBuf> tbufs(static_cast<size_t>(max_threads));
 
       // (III) Filter connected tensors and irrep pairs in parallel.
+      const size_t prep_chunk = std::clamp<size_t>(
+          dist_pairs.size() / (static_cast<size_t>(max_threads) * 64), 1, 64);
 #ifdef USE_OPENMP
 #pragma omp parallel
 #endif
@@ -232,58 +227,29 @@ namespace U3xU4
         std::vector<uint32_t> tensors1;
         std::vector<uint32_t> tensors2;
         std::vector<int> delta_fallback;
+        std::vector<int> bra_dist_to_gamma;
+        std::vector<int> ket_dist_to_gamma;
+        ShellCouplingMemo coupling_memo(tensor_shell_info.shell_checks.size());
 
 #ifdef USE_OPENMP
-#pragma omp for schedule(dynamic)
+#pragma omp for schedule(dynamic, prep_chunk)
 #endif
         for (size_t p = 0; p < dist_pairs.size(); ++p)
         {
           auto [bra_dist_id, ket_dist_id] = dist_pairs[p];
 
           auto bra_dist = basis.distribution(bra_dist_id);
-          const auto& bra_gamma_irreps_ids = basis.group_dists[bra_dist_id];
-          auto bra_dist_to_gamma = map_by_positive_order(bra_dist);
-
           auto ket_dist = basis.distribution(ket_dist_id);
-          const auto& ket_gamma_irreps_ids = basis.group_dists[ket_dist_id];
-          auto ket_dist_to_gamma = map_by_positive_order(ket_dist);
 
-          const size_t n_shells = ket_dist.size();
-          // Particle conservation across every HO shell (stack delta for <=32).
-          auto all_shells_particles = [&](const auto& tensor)
-          {
-            if (n_shells <= 32)
-            {
-              int delta[32]{};
-              for (const auto& G : tensor.Gammas())
-              {
-                const size_t n = static_cast<size_t>(G.shell());
-                if (n >= n_shells) return false;
-                delta[n] = G.num_ads() - G.num_ats();
-                if (ket_dist[n] < G.num_ats()) return false;
-              }
-              for (size_t n = 0; n < n_shells; ++n)
-                if (ket_dist[n] + delta[n] != bra_dist[n]) return false;
-              return true;
-            }
-            delta_fallback.assign(n_shells, 0);
-            for (const auto& G : tensor.Gammas())
-            {
-              const size_t n = static_cast<size_t>(G.shell());
-              if (n >= n_shells) return false;
-              delta_fallback[n] = G.num_ads() - G.num_ats();
-              if (ket_dist[n] < G.num_ats()) return false;
-            }
-            for (size_t n = 0; n < n_shells; ++n)
-              if (ket_dist[n] + delta_fallback[n] != bra_dist[n]) return false;
-            return true;
-          };
-
-          tensors1.clear();
-          for (size_t i = 0; i < tensors.size(); ++i)
-            if (all_shells_particles(tensors[i]))
-              tensors1.push_back(static_cast<uint32_t>(i));
+          const DistMatchSummary dist_match = filter_dist_pair_tensors(
+              tensor_shell_info, tensors, bra_dist, ket_dist, tensors1,
+              delta_fallback);
           if (tensors1.empty()) continue;
+
+          const auto& bra_gamma_irreps_ids = basis.group_dists[bra_dist_id];
+          const auto& ket_gamma_irreps_ids = basis.group_dists[ket_dist_id];
+          fill_positive_order(bra_dist, bra_dist_to_gamma);
+          fill_positive_order(ket_dist, ket_dist_to_gamma);
 
           for (const auto& [bra_gamma_id, bra_irrep_ids] : bra_gamma_irreps_ids)
           {
@@ -296,43 +262,10 @@ namespace U3xU4
               if (bra_gamma_id < ket_gamma_id) continue;
 #endif
               auto ket_gamma = basis.gamma(ket_gamma_id);
-              const uint32_t diff_shell_mask = compute_diff_shell_mask(
-                  bra_dist_to_gamma, bra_gamma, ket_dist_to_gamma, ket_gamma);
-
-              auto single_shell_coupling = [&](const auto& G)
-              {
-                auto n = G.shell();
-                su3::irrep i3, f3;
-                u4::irrep i4, f4;
-                if (bra_dist_to_gamma[n] >= 0)
-                {
-                  f3 = bra_gamma[bra_dist_to_gamma[n]].su3;
-                  f4 = bra_gamma[bra_dist_to_gamma[n]].u4;
-                }
-                if (ket_dist_to_gamma[n] >= 0)
-                {
-                  i3 = ket_gamma[ket_dist_to_gamma[n]].su3;
-                  i4 = ket_gamma[ket_dist_to_gamma[n]].u4;
-                }
-                return u3::Rho(i3, G.u3(), f3) > 0 &&
-                       u4::Eta(i4, G.u4(), f4) > 0;
-              };
-
-              auto all_shells_coupling = [&](const auto& tensor)
-              {
-                return std::all_of(tensor.Gammas().begin(),
-                                   tensor.Gammas().end(),
-                                   single_shell_coupling);
-              };
-
-              tensors2.clear();
-              for (const uint32_t i : tensors1)
-              {
-                if ((tensor_shell_info.shell_mask[i] & diff_shell_mask) !=
-                    diff_shell_mask)
-                  continue;
-                if (all_shells_coupling(tensors[i])) tensors2.push_back(i);
-              }
+              filter_gamma_pair_tensors(
+                  tensor_shell_info, tensors1, dist_match, bra_dist_to_gamma,
+                  bra_gamma, ket_dist_to_gamma, ket_gamma, coupling_memo,
+                  tensors2);
               if (tensors2.empty()) continue;
 
               const size_t pair_start = tb.irrep_pairs.size();
@@ -365,70 +298,19 @@ namespace U3xU4
         }
       }
 
+      tensor_shell_info.release_prep_indices();
       std::vector<std::pair<uint32_t, uint32_t>>().swap(dist_pairs);
 #ifdef USE_MPI
       std::vector<uint32_t>().swap(term_rank_pos);
 #endif
 
-      // (IV) Merge per-thread flat prep buffers into exact-reserved CSR sets.
-      size_t total_tids = 0, total_tsets = 0, total_pairs = 0;
-      for (const auto& tb : tbufs)
-      {
-        total_tids += tb.tensor_ids.size();
-        total_tsets += tb.tensor_offsets.size() - 1;
-        total_pairs += tb.irrep_pairs.size();
-      }
-
+      // (IV) Parallel 2-pass counting scatter-merge from tbufs into term_bra
+      // buckets + parallel per-bucket sort by (ket_rank, tset_id, bra_id,
+      // ket_id) + parallel block_id_of_ci & disjoint term_bra group spans.
       FlatTensorSets connected_tensors;
-      connected_tensors.ids.reserve(total_tids);
-      connected_tensors.offsets.reserve(total_tsets + 1);
       std::vector<ConnectedIrrepPair> connected_irreps;
-      connected_irreps.reserve(total_pairs);
-
-      for (auto& tb : tbufs)
-      {
-        const size_t n_hits = tb.tensor_offsets.size() - 1;
-        for (size_t h = 0; h < n_hits; ++h)
-        {
-          const uint32_t tset_id =
-              static_cast<uint32_t>(connected_tensors.size());
-          const uint32_t t0 = tb.tensor_offsets[h];
-          const uint32_t t1 = tb.tensor_offsets[h + 1];
-          connected_tensors.ids.insert(connected_tensors.ids.end(),
-                                       tb.tensor_ids.begin() + t0,
-                                       tb.tensor_ids.begin() + t1);
-          connected_tensors.offsets.push_back(
-              static_cast<uint32_t>(connected_tensors.ids.size()));
-
-          const uint32_t p0 = tb.pair_offsets[h];
-          const uint32_t p1 = tb.pair_offsets[h + 1];
-          for (uint32_t pi = p0; pi < p1; ++pi)
-          {
-            const auto [bid, kid] = tb.irrep_pairs[pi];
-            connected_irreps.push_back({bid, kid, tset_id});
-          }
-        }
-        std::vector<uint32_t>().swap(tb.tensor_ids);
-        std::vector<uint32_t>().swap(tb.tensor_offsets);
-        std::vector<std::pair<uint32_t, uint32_t>>().swap(tb.irrep_pairs);
-        std::vector<uint32_t>().swap(tb.pair_offsets);
-      }
-      std::vector<PrepThreadBuf>().swap(tbufs);
-
-      auto block_id_of_ci = reorder_into_blocks(
-          connected_irreps, connected_tensors, irreps, irreps, tensors, &term,
-          &term);
-
-      // Disjoint term_bra row-owner groups for race-free per-group row sorting
-      // and striped slab commits. Every kept pair satisfies bra_id >= ket_id,
-      // so lower-triangle writes stay strictly inside bra_id's row range.
-      std::vector<size_t> group_start;
-      for (size_t ci = 0; ci < connected_irreps.size(); ++ci)
-        if (ci == 0 ||
-            term[connected_irreps[ci].bra_id] !=
-                term[connected_irreps[ci - 1].bra_id])
-          group_start.push_back(ci);
-      group_start.push_back(connected_irreps.size());
+      auto [block_id_of_ci, group_start] = merge_and_reorder_prep_tbufs(
+          tbufs, connected_tensors, connected_irreps, tensors, term, term);
 
       const size_t n_groups = group_start.empty() ? 0 : group_start.size() - 1;
       std::vector<size_t> group_order(n_groups);
@@ -534,6 +416,7 @@ namespace U3xU4
       }
 
       U3xU4::RME_db RMEdb(basis.maxShell());
+      tensor_shell_info.bind_rme_db(RMEdb);
 #ifdef DIAGNOSE_MEMORY
       if (!detail::g_force_full_local_csr)
       {
@@ -641,6 +524,7 @@ namespace U3xU4
             group_buf.reset(total_grp_rows);
           }
           cached_bra_id = static_cast<size_t>(-1);
+          rme_scratch.gamma_run.invalidate();
 
           for (size_t ci = ci_beg; ci < ci_end; ++ci)
           {
@@ -705,7 +589,8 @@ namespace U3xU4
                 bra_labels, bra_amax, bra_dim, ket_labels, ket_amax, ket_dim,
                 cgcJ, JJ, JJ_opt, JJ, MMT, MMT_opt, MMT, gelfand_labels, RMEdb,
                 cgcs, racah9, wigU3SO3db, wigU4SU2SU2db, uT_view,
-                single_rme_cache, rme_scratch, w_cache, MEs.data());
+                single_rme_cache, rme_scratch, w_cache, MEs.data(),
+                /*lazy_zero_me=*/false, connected_tensors_id);
 
             if (qform_mode)
             {
@@ -869,6 +754,7 @@ namespace U3xU4
             group_buf.release_excess();
           }
           if (MEs.capacity() > 1'000'000) std::vector<double>().swap(MEs);
+          rme_scratch.gamma_run.maybe_shrink();
         }
 
         if (qform_mode)

@@ -26,6 +26,7 @@
 //   - all vectors live inside a reusable thread-local instance so capacities
 //     stabilize after the first few calls (zero heap churn).
 
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -72,20 +73,70 @@ namespace U3xU4
       }
     };
 
+    struct BoundKey
+    {
+      uint64_t f_bits;
+      uint64_t i_bits;
+      uint32_t sst_id;
+      uint32_t pad = 0;
+      bool operator==(const BoundKey&) const = default;
+    };
+    static_assert(sizeof(BoundKey) == 24);
+
+    struct BoundKeyHash
+    {
+      using is_avalanching = void;
+
+      size_t operator()(const BoundKey& k) const noexcept
+      {
+        const uint64_t h = rme_detail::mix64(
+            k.f_bits ^ (uint64_t(k.sst_id) * 0x9e3779b97f4a7c15ULL));
+        return static_cast<size_t>(rme_detail::mix64(h ^ k.i_bits));
+      }
+    };
+
     struct Entry
     {
       const double* data = nullptr;
       uint16_t af = 0, ai = 0, a0 = 0, rho = 0, eta = 0;
+      uint8_t flags = 0;
 
       RmeStepView view() const noexcept
       {
-        return {data, af, ai, a0, rho, eta};
+        return {data, af, ai, a0, rho, eta, flags};
       }
     };
+    static_assert(sizeof(Entry) == 24);
 
     boost::unordered_flat_map<Key, Entry, KeyHash> map;
+    boost::unordered_flat_map<BoundKey, Entry, BoundKeyHash> bound_map;
+    const void* bound_owner = nullptr;
+    const RME_db* bound_db = nullptr;
+    uint64_t bound_db_epoch = 0;
 
-    void clear() { decltype(map){}.swap(map); }
+    void clear()
+    {
+      decltype(map){}.swap(map);
+      decltype(bound_map){}.swap(bound_map);
+      bound_owner = nullptr;
+      bound_db = nullptr;
+      bound_db_epoch = 0;
+    }
+
+    // Bind cache to a specific (TensorShellInfo owner, RME_db) generation;
+    // drops stale entries automatically if reused across operators or after
+    // RME_db::finalize().
+    void sync_bound(const void* owner, const RME_db& RMEdb)
+    {
+      const uint64_t ep = RMEdb.epoch();
+      if (bound_owner != owner || bound_db != &RMEdb || bound_db_epoch != ep)
+      {
+        bound_map.clear();
+        bound_owner = owner;
+        bound_db = &RMEdb;
+        bound_db_epoch = ep;
+      }
+    }
 
     static uint64_t pack_gamma(const U3xU4::GammaElement& g)
     {
@@ -96,6 +147,64 @@ namespace U3xU4
              (uint64_t(uint8_t(g.P2()))  << 16) |
              (uint64_t(uint8_t(g.P3()))  << 8)  |
               uint64_t(uint8_t(g.n44()));
+    }
+
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
+    RmeStepView get_bound_miss(const BoundKey& key,
+                               uint32_t sst_id,
+                               std::atomic<RME_db::RMEFile*>* sst_files,
+                               const U3xU4::SingleShellTensor& t,
+                               const U3xU4::GammaElement& f,
+                               const U3xU4::GammaElement& i,
+                               const U3xU4::Table_gelfand& labels,
+                               U3xU4::RME_db& RMEdb)
+    {
+      RmeDataView v;
+      if (sst_files != nullptr)
+      {
+        RME_db::RMEFile* fp =
+            sst_files[sst_id].load(std::memory_order_acquire);
+        if (fp == nullptr)
+        {
+          fp = RMEdb.get_file_ptr(t);
+          sst_files[sst_id].store(fp, std::memory_order_release);
+        }
+        v = RMEdb.get_view_from_file(fp, t, f, i, labels);
+      }
+      else
+      {
+        v = RMEdb.get_view(t, f, i, labels);
+      }
+      assert(!v.empty());
+      constexpr size_t kMaxU16 = std::numeric_limits<uint16_t>::max();
+      assert(v.af <= kMaxU16 && v.ai <= kMaxU16 && v.a0 <= kMaxU16 &&
+             v.rho <= kMaxU16 && v.eta <= kMaxU16);
+      const Entry e{v.data,
+                    static_cast<uint16_t>(v.af),
+                    static_cast<uint16_t>(v.ai),
+                    static_cast<uint16_t>(v.a0),
+                    static_cast<uint16_t>(v.rho),
+                    static_cast<uint16_t>(v.eta),
+                    static_cast<uint8_t>(RmeStepView::kPopulated |
+                                         (v.is_zero ? RmeStepView::kZero : 0u))};
+      bound_map.emplace(key, e);
+      return e.view();
+    }
+
+    RmeStepView get_bound(uint32_t sst_id,
+                          std::atomic<RME_db::RMEFile*>* sst_files,
+                          const U3xU4::SingleShellTensor& t,
+                          const U3xU4::GammaElement& f,
+                          const U3xU4::GammaElement& i,
+                          const U3xU4::Table_gelfand& labels,
+                          U3xU4::RME_db& RMEdb)
+    {
+      const BoundKey key{pack_gamma(f), pack_gamma(i), sst_id, 0u};
+      if (auto it = bound_map.find(key); it != bound_map.end())
+        return it->second.view();
+      return get_bound_miss(key, sst_id, sst_files, t, f, i, labels, RMEdb);
     }
 
     RmeStepView get(const U3xU4::SingleShellTensor& t,
@@ -117,9 +226,102 @@ namespace U3xU4
                     static_cast<uint16_t>(v.ai),
                     static_cast<uint16_t>(v.a0),
                     static_cast<uint16_t>(v.rho),
-                    static_cast<uint16_t>(v.eta)};
+                    static_cast<uint16_t>(v.eta),
+                    static_cast<uint8_t>(RmeStepView::kPopulated |
+                                         (v.is_zero ? RmeStepView::kZero : 0u))};
       map.emplace(key, e);
       return e.view();
+    }
+  };
+
+  // Per-thread cache of single-shell RME views, zero-shell status, and
+  // uncoupling phase reused across consecutive (bra_id, ket_id) pairs sharing
+  // identical (bra.gamma, ket.gamma) and tensors2 slice (same tset_id).
+  // Every cached data pointer is either static (kOne, kSqrt2, kVacAnn1,
+  // identity_matrix_ptr), run-local (vac_ann2), or pointer-stable in RME_db.
+  struct GammaRunCache
+  {
+    static constexpr uint8_t kUnknown = 0;
+    static constexpr uint8_t kValid   = 1;
+    static constexpr uint8_t kZero    = 2;
+
+    uint32_t cur_run_id = std::numeric_limits<uint32_t>::max();
+    size_t n_shells = 0;
+    std::vector<uint8_t> state;          // size = tensors2.size()
+    std::vector<int8_t> phases;          // size = tensors2.size()
+    std::vector<RmeStepView> views;      // size = tensors2.size() * n_shells
+    std::vector<double> vac_ann2;        // per-shell scalar for (A_f=0, A_i=2)
+    std::vector<uint8_t> vac_ann2_ready; // size = n_shells
+
+    void invalidate() noexcept
+    {
+      cur_run_id = std::numeric_limits<uint32_t>::max();
+    }
+
+    void begin_run(uint32_t run_id, size_t n_tensors2, size_t ns)
+    {
+      if (run_id == cur_run_id && n_shells == ns && state.size() == n_tensors2)
+        return;
+      cur_run_id = run_id;
+      n_shells = ns;
+      state.assign(n_tensors2, kUnknown);
+      if (phases.size() < n_tensors2) phases.resize(n_tensors2);
+      const size_t need_views = n_tensors2 * ns;
+      if (views.size() < need_views) views.resize(need_views);
+      vac_ann2_ready.assign(ns, 0);
+      if (vac_ann2.size() < ns) vac_ann2.resize(ns);
+    }
+
+    void maybe_shrink()
+    {
+      if (views.capacity() > 16384)
+      {
+        std::vector<RmeStepView>{}.swap(views);
+        std::vector<uint8_t>{}.swap(state);
+        std::vector<int8_t>{}.swap(phases);
+        cur_run_id = std::numeric_limits<uint32_t>::max();
+      }
+    }
+
+    void clear()
+    {
+      std::vector<uint8_t>{}.swap(state);
+      std::vector<int8_t>{}.swap(phases);
+      std::vector<RmeStepView>{}.swap(views);
+      std::vector<double>{}.swap(vac_ann2);
+      std::vector<uint8_t>{}.swap(vac_ann2_ready);
+      cur_run_id = std::numeric_limits<uint32_t>::max();
+      n_shells = 0;
+    }
+  };
+
+  // Exact row-major index map expanding a spectator-factored core RME block
+  // fin[af_core x ai_core x K] into full [bra_amax x ket_amax x K]:
+  // every nonzero entry sits at
+  //   p_bra = core_f_off[cf] + spec_f_off[d],
+  //   p_ket = core_i_off[ci] + spec_i_off[d]
+  // for cf in [0, af_core), ci in [0, ai_core), d in [0, D), with value
+  // fin(cf, ci, k). Never populated when D == 1 (spec_map == nullptr).
+  struct SpectatorMap
+  {
+    size_t D = 1;
+    size_t af_core = 0;
+    size_t ai_core = 0;
+    size_t bra_amax = 0;
+    size_t ket_amax = 0;
+    std::vector<uint32_t> core_f_off; // size = af_core
+    std::vector<uint32_t> core_i_off; // size = ai_core
+    std::vector<uint32_t> spec_f_off; // size = D
+    std::vector<uint32_t> spec_i_off; // size = D
+
+    void clear()
+    {
+      D = 1;
+      af_core = ai_core = bra_amax = ket_amax = 0;
+      std::vector<uint32_t>{}.swap(core_f_off);
+      std::vector<uint32_t>{}.swap(core_i_off);
+      std::vector<uint32_t>{}.swap(spec_f_off);
+      std::vector<uint32_t>{}.swap(spec_i_off);
     }
   };
 
@@ -135,6 +337,8 @@ namespace U3xU4
     rme_detail::RmeContractWorkspace ws;
     rme_detail::U3U9ThreadCache u3u9_cache;
     rme_detail::U4U9ThreadCache u4u9_cache;
+    GammaRunCache gamma_run;
+    SpectatorMap spec_map;
 
     void maybe_shrink()
     {
@@ -152,6 +356,8 @@ namespace U3xU4
       ws.clear();
       u3u9_cache.clear();
       u4u9_cache.clear();
+      gamma_run.clear();
+      spec_map.clear();
     }
   };
 
@@ -306,8 +512,43 @@ namespace U3xU4
     using BranchCallback = void (*)(void* ctx, size_t active_idx,
                                     const RmeStepBuf& fin, int8_t phase);
 
-    // Stream RMEs for the selected subset `active[0 .. n_active)` directly to
-    // `on_branch` without allocating sam::RME or copying fin.data.
+    // Factored streaming callback: when spectator multiplicity D == 1,
+    // `spec_map` is nullptr and `fin` has full shape [bra_amax x ket_amax x K];
+    // when D > 1, `fin` has core shape [af_core x ai_core x K] and `spec_map`
+    // maps each (cf, ci, d) onto its exact (p_bra, p_ket) diagonal slot.
+    using FactoredBranchCallback = void (*)(void* ctx, size_t active_idx,
+                                            const RmeStepBuf& fin, int8_t phase,
+                                            const SpectatorMap* spec_map);
+
+    // Optional pre-bound dense SingleShellTensor IDs + lazy-atomic RMEFile*
+    // table + gamma-run view/phase slot for one tensor in compute_RMEs_stream().
+    struct SingleRmeBinding
+    {
+      const uint32_t* tensor_sst_ids = nullptr; // indexed by gamma_idx[s]
+      std::atomic<RME_db::RMEFile*>* sst_files = nullptr; // indexed by sst_id
+      uint8_t* run_state = nullptr;       // GammaRunCache::state[ti]
+      int8_t* run_phase = nullptr;        // GammaRunCache::phases[ti]
+      RmeStepView* run_views = nullptr;   // GammaRunCache::views + ti * n_shells
+      double* vac_ann2 = nullptr;         // GammaRunCache::vac_ann2.data()
+      uint8_t* vac_ann2_ready = nullptr;  // GammaRunCache::vac_ann2_ready.data()
+    };
+
+    // Stream spectator-factored RMEs for `active[0 .. n_active)` directly to
+    // `on_branch` without materializing dense spectator identities.
+    void compute_RMEs_stream(const ManyNucleonBasis::Irrep& bra,
+                             const ManyNucleonBasis::Irrep& ket,
+                             const U3xU4::Table_gelfand& labels,
+                             U3xU4::RME_db& RMEdb,
+                             const ActiveBranch* active,
+                             size_t n_active,
+                             FactoredBranchCallback on_branch,
+                             void* ctx,
+                             SingleRmeThreadCache* single_cache = nullptr,
+                             RmeComputeScratch* scratch = nullptr,
+                             const SingleRmeBinding* rme_binding = nullptr) const;
+
+    // Backward-compatible unfactored streaming overload (expands D > 1 blocks
+    // before invoking `on_branch`; zero extra cost when D == 1).
     void compute_RMEs_stream(const ManyNucleonBasis::Irrep& bra,
                              const ManyNucleonBasis::Irrep& ket,
                              const U3xU4::Table_gelfand& labels,
@@ -317,7 +558,8 @@ namespace U3xU4
                              BranchCallback on_branch,
                              void* ctx,
                              SingleRmeThreadCache* single_cache = nullptr,
-                             RmeComputeScratch* scratch = nullptr) const;
+                             RmeComputeScratch* scratch = nullptr,
+                             const SingleRmeBinding* rme_binding = nullptr) const;
 
     // Compute RMEs for all surviving branches into `out` (1-to-1 with
     // surviving_omega_idx). If `single_cache` is provided, non-trivial

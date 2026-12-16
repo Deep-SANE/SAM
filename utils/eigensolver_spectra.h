@@ -145,16 +145,10 @@ namespace utils
             }
             else
             {
-#ifdef USE_OPENMP
-#pragma omp parallel for schedule(runtime)
-#endif
-              for (int i = 0; i < dim_; i++)
-              {
-                double sum = 0.0;
-                for (auto k = row_ptr[i]; k < row_ptr[i+1]; k++)
-                  sum += values[k] * x_in[col_idx[k]];
-                y_out[i] = sum;
-              }
+              utils::detail::spmv_general(row_ptr.data(), col_idx.data(),
+                                          values.data(),
+                                          static_cast<Index>(dim_),
+                                          x_in, y_out);
             }
 
             MPI_Allreduce(MPI_IN_PLACE, y_out, dim_, MPI_DOUBLE, MPI_SUM,
@@ -234,17 +228,10 @@ namespace utils
           }
           else
           {
-            std::fill(y.begin(), y.end(), 0.0);
-#ifdef USE_OPENMP
-#pragma omp parallel for schedule(runtime)
-#endif
-            for (int i = 0; i < n; i++)
-            {
-              double sum = 0.0;
-              for (auto k = row_ptr[i]; k < row_ptr[i+1]; k++)
-                sum += values[k] * x[col_idx[k]];
-              y[i] = sum;
-            }
+            utils::detail::spmv_general(row_ptr.data(), col_idx.data(),
+                                        values.data(),
+                                        static_cast<utils::CSRMatrix::Index>(n),
+                                        x.data(), y.data());
           }
 
           MPI_Allreduce(MPI_IN_PLACE, y.data(), n, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);

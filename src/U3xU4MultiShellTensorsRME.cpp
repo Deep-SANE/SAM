@@ -534,7 +534,7 @@ namespace U3xU4
 
     auto get_single = [&](size_t k) -> RmeStepView
     {
-      if (single_views[k].data == nullptr)
+      if (!single_views[k].populated())
       {
         const auto& T = Gammas_[k];
         const auto& f = bra.gamma[k];
@@ -561,7 +561,15 @@ namespace U3xU4
         {
           const RmeDataView v = RMEdb.get_view(T, f, i, labels);
           assert(!v.empty());
-          single_views[k] = {v.data, v.af, v.ai, v.a0, v.rho, v.eta};
+          single_views[k] = {v.data,
+                             static_cast<uint32_t>(v.af),
+                             static_cast<uint32_t>(v.ai),
+                             static_cast<uint32_t>(v.a0),
+                             static_cast<uint32_t>(v.rho),
+                             static_cast<uint32_t>(v.eta),
+                             static_cast<uint8_t>(
+                                 RmeStepView::kPopulated |
+                                 (v.is_zero ? RmeStepView::kZero : 0u))};
         }
       }
       return single_views[k];
@@ -570,11 +578,55 @@ namespace U3xU4
     std::vector<sam::RME> RMEs;
     RMEs.reserve(Omegas_LLSSTTstrengths_.size());
 
+    const size_t bra_amax = alphamax(bra.gamma, bra.omega);
+    const size_t ket_amax = alphamax(ket.gamma, ket.omega);
+    auto make_zero_rme = [&](const auto& Omegas_) -> sam::RME
+    {
+      const size_t a0 = alphamax(Gammas_, Omegas_);
+      const auto& last_b =
+          bra.omega.empty() ? bra.gamma[0].u3u4() : bra.omega.back().u3u4();
+      const auto& last_k =
+          ket.omega.empty() ? ket.gamma[0].u3u4() : ket.omega.back().u3u4();
+      const auto& last_o =
+          Omegas_.empty() ? Gammas_[0].u3u4() : Omegas_.back().u3u4();
+      const size_t rho =
+          static_cast<size_t>(u3::Rho(last_k.u3(), last_o.u3(), last_b.u3()));
+      const size_t eta =
+          static_cast<size_t>(u4::Eta(last_k.u4(), last_o.u4(), last_b.u4()));
+      return sam::RME(std::vector<double>(bra_amax * ket_amax * a0 * rho * eta,
+                                          0.0),
+                      bra_amax, ket_amax, a0, rho, eta);
+    };
+
+    bool any_single_zero = false;
+    for (size_t k = 0; k < ns; ++k)
+    {
+      if (Gammas_[k].identity()) continue;
+      if (get_single(k).is_zero())
+      {
+        any_single_zero = true;
+        break;
+      }
+    }
+    if (any_single_zero)
+    {
+      for (const auto& [Omegas_, LLSSTTstrengths_] : Omegas_LLSSTTstrengths_)
+      {
+        assert(bra.omega.size() == Omegas_.size());
+        RMEs.emplace_back(make_zero_rme(Omegas_));
+      }
+      ws.maybe_shrink();
+      for (auto& b : single_bufs) b.maybe_shrink();
+      for (auto& b : prefix_bufs) b.maybe_shrink();
+      return RMEs;
+    }
+
     for (const auto& [Omegas_, LLSSTTstrengths_] : Omegas_LLSSTTstrengths_)
     {
       assert(bra.omega.size() == Omegas_.size());
 
       const RmeStepView s0 = get_single(0);
+      bool zero_branch = false;
 
       for (size_t k = 1; k < ns; k++)
       {
@@ -608,6 +660,11 @@ namespace U3xU4
             A.u3(), B.u3(), C.u3(), D.u3(), AB.u3(), CD.u3(),
             AC.u3(), BD.u3(), ABCD.u3(), rhoACmax, rhoBDmax,
             rhoABCDmax, rhoABmax, rhoCDmax, rhoACBDmax);
+        if (u3_ptr == nullptr)
+        {
+          zero_branch = true;
+          break;
+        }
 
         const int etaACmax = ket.omega[k - 1].etamax();
         const int etaBDmax = Omegas_[k - 1].etamax();
@@ -620,6 +677,11 @@ namespace U3xU4
             A.u4(), B.u4(), C.u4(), D.u4(), AB.u4(), CD.u4(),
             AC.u4(), BD.u4(), ABCD.u4(), etaACmax, etaBDmax,
             etaABCDmax, etaABmax, etaCDmax, etaACBDmax);
+        if (u4_ptr == nullptr)
+        {
+          zero_branch = true;
+          break;
+        }
 
         rme_detail::contract_rme_step(
             RMEsL, RMEsR, u3_ptr, u4_ptr,
@@ -630,10 +692,16 @@ namespace U3xU4
             ws, prefix_bufs[k]);
       }
 
+      if (zero_branch)
+      {
+        RMEs.emplace_back(make_zero_rme(Omegas_));
+        continue;
+      }
+
       const RmeStepView fin =
           (ns == 1) ? s0 : RmeStepView(prefix_bufs[ns - 1]);
-      assert(fin.af == alphamax(bra.gamma, bra.omega));
-      assert(fin.ai == alphamax(ket.gamma, ket.omega));
+      assert(fin.af == bra_amax);
+      assert(fin.ai == ket_amax);
       assert(fin.a0 == alphamax(Gammas_, Omegas_));
 
       const size_t n_fin = fin.len();

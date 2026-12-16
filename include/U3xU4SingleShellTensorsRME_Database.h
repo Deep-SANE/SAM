@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -24,13 +25,16 @@
 namespace U3xU4
 {
   // Zero-copy view into an RME_db record (pointer-stable until finalize()).
+  // When is_zero is true, the RME exists and every entry is identically 0.0
+  // (0 bytes stored in DoubleArena; data == nullptr while len() > 0).
   struct RmeDataView
   {
     const double* data = nullptr;
     size_t af = 0, ai = 0, a0 = 0, rho = 0, eta = 0;
+    bool is_zero = false;
 
     size_t len() const { return af * ai * a0 * rho * eta; }
-    bool empty() const { return data == nullptr || len() == 0; }
+    bool empty() const { return len() == 0 || (!is_zero && data == nullptr); }
   };
 
   class RME_db
@@ -64,11 +68,24 @@ namespace U3xU4
       auto operator<=>(const RMEKey&) const = default;
     };
 
-    // Non-owning slice into RMEFile's pointer-stable double arena
+    // Non-owning slice into RMEFile's pointer-stable double arena.
+    // Distinguishes 3 states in 16 bytes:
+    //   ptr == nullptr          -> key not present in RMEFile
+    //   ptr == zero_sentinel()  -> present & identically 0.0 (0 arena bytes)
+    //   otherwise               -> present & nonzero slice in DoubleArena
     struct RMEView
     {
       const double* ptr = nullptr;
       uint32_t len = 0;
+
+      static const double* zero_sentinel() noexcept
+      {
+        static constexpr double kZeroDummy = 0.0;
+        return &kZeroDummy;
+      }
+
+      bool found() const noexcept { return ptr != nullptr; }
+      bool is_zero() const noexcept { return ptr == zero_sentinel(); }
     };
 
     // Pointer-stable chunked arena for RME doubles (never invalidates pointers
@@ -116,9 +133,13 @@ namespace U3xU4
       }
     };
 
-    // File for a U3xU4::SingleShellTensor
-    struct RMEFile
+  public:
+    // Opaque per-SingleShellTensor RME file handle (pointer-stable until
+    // RME_db::finalize() or ~RME_db()). Internals are private to RME_db.
+    class RMEFile
     {
+      friend class RME_db;
+
       std::string path;
 
       // Pointer-stable storage for all RME double payloads of this file
@@ -129,7 +150,7 @@ namespace U3xU4
       size_t initial_size = 0;
       size_t bytes = 0; // live memory of this file's rme payloads
 
-      mutable std::mutex file_mutex_;
+      mutable std::shared_mutex file_mutex_;
 
       // constructor
       explicit RMEFile(const std::string& path_);
@@ -150,16 +171,29 @@ namespace U3xU4
       // add new key and rmes (copying compatibility helper)
       std::vector<double> append_or_get(const RMEKey& key,
                                         const std::vector<double>& rmes);
+
+    public:
+      ~RMEFile() = default;
+      RMEFile(const RMEFile&) = delete;
+      RMEFile& operator=(const RMEFile&) = delete;
     };
 
+  private:
     // Hash table of files keyed by compact 32-byte structural POD key
     boost::unordered_flat_map<SingleShellTensorKey,
                               std::unique_ptr<RMEFile>,
                               SingleShellTensorKeyHash> cache_;
 
     mutable std::shared_mutex cache_mutex_;
+    std::atomic<uint64_t> epoch_{1};
 
     RMEFile& getFile(const U3xU4::SingleShellTensor& t);
+
+    RmeDataView get_view_impl(RMEFile& rme_file,
+                              const U3xU4::SingleShellTensor& t,
+                              const U3xU4::GammaElement& f,
+                              const U3xU4::GammaElement& i,
+                              const U3xU4::Table_gelfand& labels);
 
   public:
     RME_db();
@@ -168,10 +202,29 @@ namespace U3xU4
     // Free all in-memory RME data (call after computation is done)
     void finalize();
 
+    // Monotonic generation counter incremented by finalize() so external
+    // RMEFile* / DoubleArena pointer caches can detect invalidation.
+    uint64_t epoch() const noexcept
+    {
+      return epoch_.load(std::memory_order_acquire);
+    }
+
     // Diagnostic snapshot for the memory monitor: (#files loaded, #records)
     // currently held, and the live bytes of the in-memory cache.
     std::pair<std::size_t, std::size_t> cache_stats() const;
     std::size_t cache_bytes() const;
+
+    // Obtain a pointer-stable handle to the RMEFile for `t` (valid until
+    // finalize() or ~RME_db()). Lazily loads the file on first miss.
+    RMEFile* get_file_ptr(const U3xU4::SingleShellTensor& t);
+
+    // Direct zero-copy view lookup on a pre-bound RMEFile* (skips
+    // t.structural_key(), cache_mutex_, and cache_ hash lookup).
+    RmeDataView get_view_from_file(RMEFile* file,
+                                   const U3xU4::SingleShellTensor& t,
+                                   const U3xU4::GammaElement& f,
+                                   const U3xU4::GammaElement& i,
+                                   const U3xU4::Table_gelfand& labels);
 
     // Zero-copy view for non-trivial general single-shell RMEs (pointer remains
     // valid until finalize()).

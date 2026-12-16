@@ -48,17 +48,20 @@ namespace U3xU4
       return;
     }
 
-    // Load all records into temporary flat buffers, then build one exact-sized
-    // pointer-stable chunk and bulk-load the sorted flat_map (O(R log R), 0
-    // per-record heap allocations).
+    // Load all records into temporary flat buffers, omitting identically-zero
+    // blocks from the double arena (0 bytes stored; tracked via zero_sentinel),
+    // then build one exact-sized pointer-stable chunk and bulk-load the sorted
+    // flat_map (O(R log R), 0 per-record heap allocations).
     struct RawEntry
     {
       RMEKey key;
       size_t offset;
       uint32_t len;
+      bool is_zero;
     };
     std::vector<RawEntry> entries;
     std::vector<double> values;
+    std::vector<double> tmp_rec;
 
     file.seekg(0);
     while (true)
@@ -74,25 +77,45 @@ namespace U3xU4
       utils::readBinary(file, num);
       if (!file || num == 0) break;
 
-      const size_t off = values.size();
-      values.resize(off + num);
-      file.read(reinterpret_cast<char*>(values.data() + off),
+      tmp_rec.resize(static_cast<size_t>(num));
+      file.read(reinterpret_cast<char*>(tmp_rec.data()),
                 static_cast<std::streamsize>(num * sizeof(double)));
-      if (!file)
+      if (!file) break;
+
+      bool all_zero = true;
+      for (double v : tmp_rec)
       {
-        values.resize(off);
-        break;
+        if (v != 0.0)
+        {
+          all_zero = false;
+          break;
+        }
       }
 
-      entries.push_back({RMEKey(su3, su4), off, static_cast<uint32_t>(num)});
+      if (all_zero)
+      {
+        entries.push_back(
+            {RMEKey(su3, su4), 0, static_cast<uint32_t>(num), true});
+      }
+      else
+      {
+        const size_t off = values.size();
+        values.insert(values.end(), tmp_rec.begin(), tmp_rec.end());
+        entries.push_back(
+            {RMEKey(su3, su4), off, static_cast<uint32_t>(num), false});
+      }
     }
     file.close();
 
     if (!entries.empty())
     {
-      double* base = arena.alloc_exact(values.size());
-      std::memcpy(base, values.data(), values.size() * sizeof(double));
-      bytes = values.size() * sizeof(double);
+      double* base = nullptr;
+      if (!values.empty())
+      {
+        base = arena.alloc_exact(values.size());
+        std::memcpy(base, values.data(), values.size() * sizeof(double));
+        bytes = values.size() * sizeof(double);
+      }
 
       // Sort by key and deduplicate (keeping first occurrence, matching emplace)
       std::stable_sort(entries.begin(), entries.end(),
@@ -104,7 +127,10 @@ namespace U3xU4
       for (const auto& e : entries)
       {
         if (!sorted_kv.empty() && sorted_kv.back().first == e.key) continue;
-        sorted_kv.emplace_back(e.key, RMEView{base + e.offset, e.len});
+        if (e.is_zero)
+          sorted_kv.emplace_back(e.key, RMEView{RMEView::zero_sentinel(), e.len});
+        else
+          sorted_kv.emplace_back(e.key, RMEView{base + e.offset, e.len});
       }
 
       rmes_map.insert(boost::container::ordered_unique_range,
@@ -116,14 +142,14 @@ namespace U3xU4
 
   bool RME_db::RMEFile::contains(const RMEKey& key) const
   {
-    std::lock_guard lock(file_mutex_);
+    std::shared_lock lock(file_mutex_);
     return rmes_map.find(key) != rmes_map.end();
   }
 
   RME_db::RMEView
   RME_db::RMEFile::get_view_if_exist(const RMEKey& key) const
   {
-    std::lock_guard lock(file_mutex_);
+    std::shared_lock lock(file_mutex_);
     auto it = rmes_map.find(key);
     if (it != rmes_map.end()) return it->second;
     return {};
@@ -133,9 +159,29 @@ namespace U3xU4
   RME_db::RMEFile::append_or_get_view(const RMEKey& key,
                                       const std::vector<double>& rmes)
   {
-    std::lock_guard lock(file_mutex_);
+    std::unique_lock lock(file_mutex_);
     auto it = rmes_map.find(key);
     if (it != rmes_map.end()) return it->second;
+
+    if (!rmes.empty())
+    {
+      bool all_zero = true;
+      for (double v : rmes)
+      {
+        if (v != 0.0)
+        {
+          all_zero = false;
+          break;
+        }
+      }
+      if (all_zero)
+      {
+        RMEView view{RMEView::zero_sentinel(),
+                     static_cast<uint32_t>(rmes.size())};
+        rmes_map.emplace(key, view);
+        return view;
+      }
+    }
 
     const double* p = arena.push(rmes.data(), rmes.size());
     RMEView view{p, static_cast<uint32_t>(rmes.size())};
@@ -148,7 +194,8 @@ namespace U3xU4
   RME_db::RMEFile::get_if_exist(const RMEKey& key) const
   {
     RMEView v = get_view_if_exist(key);
-    if (v.ptr == nullptr) return {};
+    if (!v.found()) return {};
+    if (v.is_zero()) return std::vector<double>(v.len, 0.0);
     return std::vector<double>(v.ptr, v.ptr + v.len);
   }
 
@@ -157,7 +204,8 @@ namespace U3xU4
       const RMEKey& key, const std::vector<double>& rmes)
   {
     RMEView v = append_or_get_view(key, rmes);
-    if (v.ptr == nullptr) return {};
+    if (!v.found()) return {};
+    if (v.is_zero()) return std::vector<double>(v.len, 0.0);
     return std::vector<double>(v.ptr, v.ptr + v.len);
   }
 
@@ -174,7 +222,7 @@ namespace U3xU4
 
     // Format filename & open file OUTSIDE lock (only once per unique file)
     auto path = dir + "/" + t.filename();
-    auto new_file = std::make_unique<RMEFile>(path);
+    std::unique_ptr<RMEFile> new_file(new RMEFile(path));
 
     // Exclusive lock to insert
     std::unique_lock lock(cache_mutex_);
@@ -219,8 +267,25 @@ namespace U3xU4
       const uint64_t num = view.len;
       utils::writeBinary(out, num);
       if (num > 0)
-        out.write(reinterpret_cast<const char*>(view.ptr),
-                  static_cast<std::streamsize>(num * sizeof(double)));
+      {
+        if (view.is_zero())
+        {
+          static constexpr double kZeros[256]{};
+          size_t rem = static_cast<size_t>(num);
+          while (rem > 0)
+          {
+            const size_t chunk = std::min<size_t>(rem, 256);
+            out.write(reinterpret_cast<const char*>(kZeros),
+                      static_cast<std::streamsize>(chunk * sizeof(double)));
+            rem -= chunk;
+          }
+        }
+        else
+        {
+          out.write(reinterpret_cast<const char*>(view.ptr),
+                    static_cast<std::streamsize>(num * sizeof(double)));
+        }
+      }
     };
 
 #ifdef USE_MPI
@@ -245,7 +310,7 @@ namespace U3xU4
         for (auto& [sk, file_ptr] : cache_)
         {
           auto& file = *file_ptr;
-          std::lock_guard file_lock(file.file_mutex_);
+          std::unique_lock file_lock(file.file_mutex_);
 
           if (file.rmes_map.size() == file.initial_size) continue;
 
@@ -315,7 +380,7 @@ namespace U3xU4
     {
       auto& file = *file_ptr;
 
-      std::lock_guard file_lock(file.file_mutex_);
+      std::unique_lock file_lock(file.file_mutex_);
 
       if (file.rmes_map.size() == file.initial_size) continue;
 
@@ -334,6 +399,7 @@ namespace U3xU4
 #endif
 
     decltype(cache_){}.swap(cache_);
+    epoch_.fetch_add(1, std::memory_order_release);
   }
 
   std::pair<std::size_t, std::size_t> RME_db::cache_stats() const
@@ -342,7 +408,7 @@ namespace U3xU4
     std::size_t files = cache_.size(), records = 0;
     for (const auto& [sk, f] : cache_)
     {
-      std::lock_guard flock(f->file_mutex_);
+      std::shared_lock flock(f->file_mutex_);
       records += f->rmes_map.size();
     }
     return {files, records};
@@ -352,17 +418,25 @@ namespace U3xU4
   {
     std::shared_lock lock(cache_mutex_);
     std::size_t b = 0;
-    for (const auto& [sk, f] : cache_) b += f->bytes;
+    for (const auto& [sk, f] : cache_)
+    {
+      std::shared_lock flock(f->file_mutex_);
+      b += f->bytes;
+    }
     return b;
   }
 
-  RmeDataView RME_db::get_view(const U3xU4::SingleShellTensor& t,
-                               const U3xU4::GammaElement& f,
-                               const U3xU4::GammaElement& i,
-                               const U3xU4::Table_gelfand& labels)
+  RME_db::RMEFile* RME_db::get_file_ptr(const U3xU4::SingleShellTensor& t)
   {
-    if (t.RME_exist(f, i) == false) return {};
+    return &getFile(t);
+  }
 
+  RmeDataView RME_db::get_view_impl(RMEFile& rme_file,
+                                    const U3xU4::SingleShellTensor& t,
+                                    const U3xU4::GammaElement& f,
+                                    const U3xU4::GammaElement& i,
+                                    const U3xU4::Table_gelfand& labels)
+  {
     assert(!t.identity());
 
     const size_t ai_max = i.alphamax();
@@ -372,12 +446,16 @@ namespace U3xU4
     const auto [rhomax, etamax] = U3xU4::RhoEta(i, t.T(), f);
 
     const RMEKey key(f, i);
-    auto& rme_file = getFile(t);
 
-    if (RMEView v = rme_file.get_view_if_exist(key); v.ptr != nullptr)
+    if (RMEView v = rme_file.get_view_if_exist(key); v.found())
     {
+      if (v.is_zero())
+        return {nullptr, af_max, ai_max, t_amax,
+                static_cast<size_t>(rhomax), static_cast<size_t>(etamax),
+                /*is_zero=*/true};
       return {v.ptr, af_max, ai_max, t_amax,
-              static_cast<size_t>(rhomax), static_cast<size_t>(etamax)};
+              static_cast<size_t>(rhomax), static_cast<size_t>(etamax),
+              /*is_zero=*/false};
     }
 
     RMEView final_view;
@@ -385,14 +463,39 @@ namespace U3xU4
     {
       // Re-check under critical in case another thread computed it first.
       final_view = rme_file.get_view_if_exist(key);
-      if (final_view.ptr == nullptr)
+      if (!final_view.found())
       {
         auto rmes = t.RME(f, i, labels);
         final_view = rme_file.append_or_get_view(key, rmes.data());
       }
     }
+    if (final_view.is_zero())
+      return {nullptr, af_max, ai_max, t_amax,
+              static_cast<size_t>(rhomax), static_cast<size_t>(etamax),
+              /*is_zero=*/true};
     return {final_view.ptr, af_max, ai_max, t_amax,
-            static_cast<size_t>(rhomax), static_cast<size_t>(etamax)};
+            static_cast<size_t>(rhomax), static_cast<size_t>(etamax),
+            /*is_zero=*/false};
+  }
+
+  RmeDataView RME_db::get_view_from_file(RMEFile* file,
+                                         const U3xU4::SingleShellTensor& t,
+                                         const U3xU4::GammaElement& f,
+                                         const U3xU4::GammaElement& i,
+                                         const U3xU4::Table_gelfand& labels)
+  {
+    assert(file != nullptr);
+    if (t.RME_exist(f, i) == false) return {};
+    return get_view_impl(*file, t, f, i, labels);
+  }
+
+  RmeDataView RME_db::get_view(const U3xU4::SingleShellTensor& t,
+                               const U3xU4::GammaElement& f,
+                               const U3xU4::GammaElement& i,
+                               const U3xU4::Table_gelfand& labels)
+  {
+    if (t.RME_exist(f, i) == false) return {};
+    return get_view_impl(getFile(t), t, f, i, labels);
   }
 
   sam::RME RME_db::get(const U3xU4::SingleShellTensor& t,
@@ -476,6 +579,9 @@ namespace U3xU4
     // (3.5) General case
     const RmeDataView view = get_view(t, f, i, labels);
     if (view.empty()) return {};
+    if (view.is_zero)
+      return {std::vector<double>(view.len(), 0.0),
+              view.af, view.ai, view.a0, view.rho, view.eta};
 
     std::vector<double> copy(view.data, view.data + view.len());
     return {std::move(copy), view.af, view.ai, view.a0, view.rho, view.eta};

@@ -17,6 +17,7 @@
 //             4-way inner product rAB*rCD*eAB*eCD to pairwise products)
 
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <vector>
 
@@ -24,14 +25,24 @@
 
 namespace U3xU4
 {
-  // Non-owning view into a single-shell or intermediate RME block.
+  // Non-owning view into a single-shell or intermediate RME block (32 B).
   struct RmeStepView
   {
-    const double* data = nullptr;
-    size_t af = 0, ai = 0, a0 = 0, rho = 0, eta = 0;
+    static constexpr uint8_t kPopulated = 1u;
+    static constexpr uint8_t kZero      = 2u;
 
-    size_t len() const { return af * ai * a0 * rho * eta; }
+    const double* data = nullptr;
+    uint32_t af = 0, ai = 0, a0 = 0, rho = 0, eta = 0;
+    uint8_t flags = 0;
+
+    size_t len() const noexcept
+    {
+      return static_cast<size_t>(af) * ai * a0 * rho * eta;
+    }
+    bool populated() const noexcept { return (flags & kPopulated) != 0; }
+    bool is_zero() const noexcept { return (flags & kZero) != 0; }
   };
+  static_assert(sizeof(RmeStepView) == 32);
 
   // Flat reusable buffer holding one intermediate or single-shell RME block.
   struct RmeStepBuf
@@ -43,7 +54,13 @@ namespace U3xU4
 
     operator RmeStepView() const noexcept
     {
-      return {data.data(), af, ai, a0, rho, eta};
+      return {data.data(),
+              static_cast<uint32_t>(af),
+              static_cast<uint32_t>(ai),
+              static_cast<uint32_t>(a0),
+              static_cast<uint32_t>(rho),
+              static_cast<uint32_t>(eta),
+              RmeStepView::kPopulated};
     }
 
     void maybe_shrink(size_t max_doubles = 512 * 1024)

@@ -13,7 +13,16 @@
 #include <new>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 #include <vector>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define SAM_RESTRICT __restrict__
+#elif defined(_MSC_VER)
+#define SAM_RESTRICT __restrict
+#else
+#define SAM_RESTRICT
+#endif
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/mman.h>
@@ -43,6 +52,77 @@
 
 namespace utils
 {
+  namespace detail
+  {
+    // Exact NNZ-balanced row range [r0, r1) for thread tid of nt using binary
+    // search on CSR row_ptr[0..nrows]. Zero persistent storage.
+    template <typename Index>
+    inline std::pair<Index, Index>
+    nnz_balanced_row_range(const Index* row_ptr, Index nrows,
+                           int tid, int nt) noexcept
+    {
+      if (nrows <= 0 || nt <= 1) return {0, nrows};
+      const Index total_nnz = row_ptr[nrows];
+      const Index q = total_nnz / nt;
+      const Index rem = total_nnz % nt;
+      auto split = [&](int t) -> Index
+      {
+        if (t <= 0) return 0;
+        if (t >= nt) return nrows;
+        const Index target = q * t + (rem * t) / nt;
+        return static_cast<Index>(
+            std::lower_bound(row_ptr, row_ptr + nrows + 1, target) - row_ptr);
+      };
+      return {split(tid), split(tid + 1)};
+    }
+
+    // y = A*x for a general (possibly rectangular, non-symmetric) CSR matrix
+    // with exact NNZ-balanced OpenMP row partitioning.
+    template <typename Index, typename ColIndex>
+    inline void spmv_general(const Index* SAM_RESTRICT rp,
+                             const ColIndex* SAM_RESTRICT cp,
+                             const double* SAM_RESTRICT vp,
+                             Index nrows,
+                             const double* x, double* y)
+    {
+      if (nrows <= 0) return;
+      if (rp[nrows] == 0)
+      {
+        std::fill(y, y + nrows, 0.0);
+        return;
+      }
+#ifdef USE_OPENMP
+#pragma omp parallel
+      {
+        const int nt  = omp_get_num_threads();
+        const int tid = omp_get_thread_num();
+        const auto [r0, r1] = nnz_balanced_row_range(rp, nrows, tid, nt);
+#else
+      {
+        const Index r0 = 0, r1 = nrows;
+#endif
+        for (Index i = r0; i < r1; ++i)
+        {
+          const Index kb = rp[i], ke = rp[i + 1];
+          double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+          Index k = kb;
+          const Index ke4 = ke - 3;
+          for (; k < ke4; k += 4)
+          {
+            s0 += vp[k]     * x[cp[k]];
+            s1 += vp[k + 1] * x[cp[k + 1]];
+            s2 += vp[k + 2] * x[cp[k + 2]];
+            s3 += vp[k + 3] * x[cp[k + 3]];
+          }
+          double sum = (s0 + s1) + (s2 + s3);
+          for (; k < ke; ++k)
+            sum += vp[k] * x[cp[k]];
+          y[i] = sum;
+        }
+      }
+    }
+  } // namespace detail
+
   inline void release_os_memory()
   {
 #if defined(__APPLE__)
@@ -898,17 +978,8 @@ namespace utils
     void spmv(const double* x, double* y) const
     {
       assert(finalized);
-#ifdef USE_OPENMP
-#pragma omp parallel for schedule(runtime)
-#endif
-      for (Index i = 0; i < nrows_; i++)
-      {
-        double sum = 0.0;
-        const Index kb = row_ptr[i], ke = row_ptr[i + 1];
-        for (Index k = kb; k < ke; k++)
-          sum += values[k] * x[col_idx[k]];
-        y[i] = sum;
-      }
+      detail::spmv_general(row_ptr.data(), col_idx.data(), values.data(),
+                           nrows_, x, y);
     }
 
     // left^T * A * right, in a single pass with no temporary vector. left has
@@ -916,47 +987,149 @@ namespace utils
     // matrix each rank returns its partial scalar; MPI_Allreduce(sum) them to
     // get the full value.
     //
-    // When symmetric_ is set only the lower triangle (col <= row) is stored, so
-    // each off-diagonal entry A(i,j) contributes both orientations to the form:
+    // When symmetric_ is set only the lower triangle (col <= row, strictly
+    // increasing per row as produced by finalize()) is stored, so each
+    // off-diagonal entry A(i,j) contributes both orientations to the form:
     // left[i] A(i,j) right[j] + left[j] A(i,j) right[i]. All accesses to left[]
     // and right[] are reads, so the transpose term is race-free under the
     // reduction (unlike the symmetric SpMV, which writes y[j]).
     double quadratic_form(const double* left, const double* right) const
     {
       assert(finalized);
+      if (nrows_ <= 0) return 0.0;
+      const Index* SAM_RESTRICT rp = row_ptr.data();
+      const ColIndex* SAM_RESTRICT cp = col_idx.data();
+      const double* SAM_RESTRICT vp = values.data();
+      if (rp[nrows_] == 0) return 0.0;
+
       double total = 0.0;
       if (symmetric_)
       {
-#ifdef USE_OPENMP
-#pragma omp parallel for reduction(+:total) schedule(runtime)
-#endif
-        for (Index i = 0; i < nrows_; i++)
+        if (left == right)
         {
-          const double li = left[i], ri = right[i];
-          double s = 0.0;
-          const Index kb = row_ptr[i], ke = row_ptr[i + 1];
-          for (Index k = kb; k < ke; k++)
+#ifdef USE_OPENMP
+#pragma omp parallel reduction(+:total)
           {
-            const Index j = col_idx[k];
-            const double v = values[k];
-            if (j == i) s += li * v * ri;
-            else        s += v * (li * right[j] + left[j] * ri);
+            const int nt  = omp_get_num_threads();
+            const int tid = omp_get_thread_num();
+            const auto [r0, r1] =
+                detail::nnz_balanced_row_range(rp, nrows_, tid, nt);
+#else
+          {
+            const Index r0 = 0, r1 = nrows_;
+#endif
+            double local_total = 0.0;
+            for (Index i = r0; i < r1; ++i)
+            {
+              const Index kb = rp[i], ke = rp[i + 1];
+              if (kb == ke) continue;
+              const double li = left[i];
+              const Index ke_off =
+                  (static_cast<Index>(cp[ke - 1]) == i) ? (ke - 1) : ke;
+              double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+              Index k = kb;
+              const Index ke4 = ke_off - 3;
+              for (; k < ke4; k += 4)
+              {
+                s0 += vp[k]     * left[cp[k]];
+                s1 += vp[k + 1] * left[cp[k + 1]];
+                s2 += vp[k + 2] * left[cp[k + 2]];
+                s3 += vp[k + 3] * left[cp[k + 3]];
+              }
+              double off = (s0 + s1) + (s2 + s3);
+              for (; k < ke_off; ++k)
+                off += vp[k] * left[cp[k]];
+              double row_sum = 2.0 * li * off;
+              if (ke_off < ke) row_sum += li * vp[ke_off] * li;
+              local_total += row_sum;
+            }
+            total += local_total;
           }
-          total += s;
+        }
+        else
+        {
+#ifdef USE_OPENMP
+#pragma omp parallel reduction(+:total)
+          {
+            const int nt  = omp_get_num_threads();
+            const int tid = omp_get_thread_num();
+            const auto [r0, r1] =
+                detail::nnz_balanced_row_range(rp, nrows_, tid, nt);
+#else
+          {
+            const Index r0 = 0, r1 = nrows_;
+#endif
+            double local_total = 0.0;
+            for (Index i = r0; i < r1; ++i)
+            {
+              const Index kb = rp[i], ke = rp[i + 1];
+              if (kb == ke) continue;
+              const double li = left[i], ri = right[i];
+              const Index ke_off =
+                  (static_cast<Index>(cp[ke - 1]) == i) ? (ke - 1) : ke;
+              double sr0 = 0.0, sr1 = 0.0, sl0 = 0.0, sl1 = 0.0;
+              Index k = kb;
+              const Index ke2 = ke_off - 1;
+              for (; k < ke2; k += 2)
+              {
+                const ColIndex j0 = cp[k], j1 = cp[k + 1];
+                const double v0 = vp[k], v1 = vp[k + 1];
+                sr0 += v0 * right[j0];
+                sl0 += v0 * left[j0];
+                sr1 += v1 * right[j1];
+                sl1 += v1 * left[j1];
+              }
+              double sr = sr0 + sr1;
+              double sl = sl0 + sl1;
+              if (k < ke_off)
+              {
+                const ColIndex j = cp[k];
+                const double v   = vp[k];
+                sr += v * right[j];
+                sl += v * left[j];
+              }
+              double row_sum = li * sr + ri * sl;
+              if (ke_off < ke) row_sum += li * vp[ke_off] * ri;
+              local_total += row_sum;
+            }
+            total += local_total;
+          }
         }
       }
       else
       {
 #ifdef USE_OPENMP
-#pragma omp parallel for reduction(+:total) schedule(runtime)
-#endif
-        for (Index i = 0; i < nrows_; i++)
+#pragma omp parallel reduction(+:total)
         {
-          double sum = 0.0;
-          const Index kb = row_ptr[i], ke = row_ptr[i + 1];
-          for (Index k = kb; k < ke; k++)
-            sum += values[k] * right[col_idx[k]];
-          total += left[i] * sum;
+          const int nt  = omp_get_num_threads();
+          const int tid = omp_get_thread_num();
+          const auto [r0, r1] =
+              detail::nnz_balanced_row_range(rp, nrows_, tid, nt);
+#else
+        {
+          const Index r0 = 0, r1 = nrows_;
+#endif
+          double local_total = 0.0;
+          for (Index i = r0; i < r1; ++i)
+          {
+            const Index kb = rp[i], ke = rp[i + 1];
+            if (kb == ke) continue;
+            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+            Index k = kb;
+            const Index ke4 = ke - 3;
+            for (; k < ke4; k += 4)
+            {
+              s0 += vp[k]     * right[cp[k]];
+              s1 += vp[k + 1] * right[cp[k + 1]];
+              s2 += vp[k + 2] * right[cp[k + 2]];
+              s3 += vp[k + 3] * right[cp[k + 3]];
+            }
+            double sum = (s0 + s1) + (s2 + s3);
+            for (; k < ke; ++k)
+              sum += vp[k] * right[cp[k]];
+            local_total += left[i] * sum;
+          }
+          total += local_total;
         }
       }
       return total;
@@ -1111,7 +1284,8 @@ namespace utils
   };
 
   // y = A*x for a symmetric matrix whose CSR arrays store only the lower
-  // triangle (including the diagonal).
+  // triangle (including the diagonal), with strictly increasing column indices
+  // col_idx[k] <= i in every row (the CSRMatrix::finalize() invariant).
   inline void symmetric_spmv_lower(
       const std::vector<CSRMatrix::Index>& row_ptr,
       const std::vector<CSRMatrix::ColIndex>& col_idx,
@@ -1121,56 +1295,167 @@ namespace utils
       std::vector<std::vector<double>>& tbuf)
   {
     using Index = CSRMatrix::Index;
+    using ColIndex = CSRMatrix::ColIndex;
+    if (dim <= 0) return;
+    const Index* SAM_RESTRICT rp = row_ptr.data();
+    const ColIndex* SAM_RESTRICT cp = col_idx.data();
+    const double* SAM_RESTRICT vp = values.data();
+    if (rp[dim] == 0)
+    {
+      std::fill(y, y + dim, 0.0);
+      return;
+    }
+
 #ifdef USE_OPENMP
+    const int max_nt = omp_get_max_threads();
+    if (tbuf.size() < static_cast<size_t>(max_nt))
+      tbuf.resize(static_cast<size_t>(max_nt));
+
+    std::array<Index, 256> row_ends_stack;
+    std::vector<Index> row_ends_heap;
+    Index* row_ends = row_ends_stack.data();
+    if (max_nt > static_cast<int>(row_ends_stack.size()))
+    {
+      row_ends_heap.resize(static_cast<size_t>(max_nt));
+      row_ends = row_ends_heap.data();
+    }
+
 #pragma omp parallel
     {
       const int nt  = omp_get_num_threads();
       const int tid = omp_get_thread_num();
 
-#pragma omp single
-      if (tbuf.size() != static_cast<size_t>(nt)) tbuf.resize(nt);
-
-      std::vector<double>& buf = tbuf[tid];
-      if (buf.size() != static_cast<size_t>(dim)) buf.assign(dim, 0.0);
-      else std::fill(buf.begin(), buf.end(), 0.0);
-
-#pragma omp for schedule(runtime)
-      for (Index i = 0; i < dim; i++)
       {
-        const double xi = x[i];
-        double yi = 0.0;
-        const Index kb = row_ptr[i], ke = row_ptr[i + 1];
-        for (Index k = kb; k < ke; k++)
+        const double* SAM_RESTRICT xp = x;
+        const auto [r0, r1] = detail::nnz_balanced_row_range(rp, dim, tid, nt);
+        const Index active_end = (r0 < r1) ? r1 : 0;
+        row_ends[tid] = active_end;
+
+        if (active_end > 0)
         {
-          const Index j  = col_idx[k];
-          const double v = values[k];
-          yi += v * x[j];
-          if (j != i) buf[j] += v * xi;   // transpose contribution
+          std::vector<double>& buf = tbuf[tid];
+          if (buf.size() < static_cast<size_t>(active_end))
+            buf.assign(static_cast<size_t>(active_end), 0.0);
+          else
+            std::fill_n(buf.data(), active_end, 0.0);
+
+          double* SAM_RESTRICT b = buf.data();
+          for (Index i = r0; i < r1; ++i)
+          {
+            const Index kb = rp[i], ke = rp[i + 1];
+            if (kb == ke) continue;
+            const double xi = xp[i];
+            const Index ke_off =
+                (static_cast<Index>(cp[ke - 1]) == i) ? (ke - 1) : ke;
+
+            double yi0 = 0.0, yi1 = 0.0, yi2 = 0.0, yi3 = 0.0;
+            Index k = kb;
+            const Index ke4 = ke_off - 3;
+            for (; k < ke4; k += 4)
+            {
+              const ColIndex j0 = cp[k];
+              const ColIndex j1 = cp[k + 1];
+              const ColIndex j2 = cp[k + 2];
+              const ColIndex j3 = cp[k + 3];
+              const double v0 = vp[k];
+              const double v1 = vp[k + 1];
+              const double v2 = vp[k + 2];
+              const double v3 = vp[k + 3];
+              yi0 += v0 * xp[j0];
+              yi1 += v1 * xp[j1];
+              yi2 += v2 * xp[j2];
+              yi3 += v3 * xp[j3];
+              // Strictly increasing col_idx guarantees j0 < j1 < j2 < j3.
+              const double b0 = b[j0];
+              const double b1 = b[j1];
+              const double b2 = b[j2];
+              const double b3 = b[j3];
+              b[j0] = b0 + v0 * xi;
+              b[j1] = b1 + v1 * xi;
+              b[j2] = b2 + v2 * xi;
+              b[j3] = b3 + v3 * xi;
+            }
+            double yi = (yi0 + yi1) + (yi2 + yi3);
+            for (; k < ke_off; ++k)
+            {
+              const ColIndex j = cp[k];
+              const double v   = vp[k];
+              yi   += v * xp[j];
+              b[j] += v * xi;
+            }
+            if (ke_off < ke) yi += vp[ke_off] * xi;
+            b[i] += yi;
+          }
         }
-        buf[i] += yi;
       }
 
-#pragma omp for schedule(static)
-      for (Index t = 0; t < dim; t++)
+#pragma omp barrier
+
       {
-        double s = 0.0;
-        for (int u = 0; u < nt; u++) s += tbuf[u][t];
-        y[t] = s;
+        const Index q = dim / nt;
+        const Index rem = dim % nt;
+        const Index t0 = q * tid + (rem * tid) / nt;
+        const Index t1 =
+            (tid + 1 == nt) ? dim : (q * (tid + 1) + (rem * (tid + 1)) / nt);
+        if (t0 < t1)
+        {
+          double* SAM_RESTRICT y_out = y;
+          std::fill(y_out + t0, y_out + t1, 0.0);
+          for (int u = 0; u < nt; ++u)
+          {
+            const Index u_end = std::min(t1, row_ends[u]);
+            if (u_end <= t0) continue;
+            const double* SAM_RESTRICT bu = tbuf[u].data();
+            for (Index t = t0; t < u_end; ++t)
+              y_out[t] += bu[t];
+          }
+        }
       }
     }
 #else
     std::fill(y, y + dim, 0.0);
-    for (Index i = 0; i < dim; i++)
+    for (Index i = 0; i < dim; ++i)
     {
+      const Index kb = rp[i], ke = rp[i + 1];
+      if (kb == ke) continue;
       const double xi = x[i];
-      double yi = 0.0;
-      for (Index k = row_ptr[i]; k < row_ptr[i + 1]; k++)
+      const Index ke_off =
+          (static_cast<Index>(cp[ke - 1]) == i) ? (ke - 1) : ke;
+      double yi0 = 0.0, yi1 = 0.0, yi2 = 0.0, yi3 = 0.0;
+      Index k = kb;
+      const Index ke4 = ke_off - 3;
+      for (; k < ke4; k += 4)
       {
-        const Index j  = col_idx[k];
-        const double v = values[k];
-        yi += v * x[j];
-        if (j != i) y[j] += v * xi;
+        const ColIndex j0 = cp[k];
+        const ColIndex j1 = cp[k + 1];
+        const ColIndex j2 = cp[k + 2];
+        const ColIndex j3 = cp[k + 3];
+        const double v0 = vp[k];
+        const double v1 = vp[k + 1];
+        const double v2 = vp[k + 2];
+        const double v3 = vp[k + 3];
+        yi0 += v0 * x[j0];
+        yi1 += v1 * x[j1];
+        yi2 += v2 * x[j2];
+        yi3 += v3 * x[j3];
+        const double y0 = y[j0];
+        const double y1 = y[j1];
+        const double y2 = y[j2];
+        const double y3 = y[j3];
+        y[j0] = y0 + v0 * xi;
+        y[j1] = y1 + v1 * xi;
+        y[j2] = y2 + v2 * xi;
+        y[j3] = y3 + v3 * xi;
       }
+      double yi = (yi0 + yi1) + (yi2 + yi3);
+      for (; k < ke_off; ++k)
+      {
+        const ColIndex j = cp[k];
+        const double v   = vp[k];
+        yi   += v * x[j];
+        y[j] += v * xi;
+      }
+      if (ke_off < ke) yi += vp[ke_off] * xi;
       y[i] += yi;
     }
     (void)tbuf;
@@ -1209,20 +1494,8 @@ namespace utils
       }
       else
       {
-#ifdef USE_OPENMP
-#pragma omp parallel for schedule(runtime)
-#endif
-        for (Index i = 0; i < nrows_; i++)
-        {
-          double sum = 0.0;
-          const Index k_start = row_ptr[i];
-          const Index k_end = row_ptr[i + 1];
-          for (Index k = k_start; k < k_end; k++)
-          {
-            sum += values[k] * x_in[col_idx[k]];
-          }
-          y_out[i] = sum;
-        }
+        detail::spmv_general(row_ptr.data(), col_idx.data(), values.data(),
+                             nrows_, x_in, y_out);
       }
 
 #ifdef USE_MPI
@@ -1232,3 +1505,5 @@ namespace utils
     }
   };
 } // namespace utils
+
+#undef SAM_RESTRICT

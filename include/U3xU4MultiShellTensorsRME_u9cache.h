@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -346,10 +347,20 @@ namespace U3xU4::rme_detail
   template <typename Key6, typename Hash6, typename Key9, typename Hash9>
   struct U9ThreadCacheBase
   {
+    static constexpr uint32_t kZeroOffset = 0xFFFFFFFFu;
+    static constexpr double kZeroTol = 1e-14;
+
     boost::unordered_flat_map<Key6, uint32_t, Hash6> single_zero;
     boost::unordered_flat_map<Key9, uint32_t, Hash9> general;
     std::vector<double> pool_;
     uint64_t epoch = 0;
+
+    static bool is_zero_block(const double* p, size_t n) noexcept
+    {
+      for (size_t i = 0; i < n; ++i)
+        if (std::fabs(p[i]) >= kZeroTol) return false;
+      return true;
+    }
 
     size_t used_bytes() const noexcept
     {
@@ -386,6 +397,28 @@ namespace U3xU4::rme_detail
       }
     }
 
+    // Enforce the soft per-thread byte cap before inserting a zero sentinel
+    // (0 pool bytes, map slot only).
+    void maybe_evict_for_zero()
+    {
+      const size_t cap = u9_cache_cap_bytes_per_group();
+      const size_t used_limit = (cap * 2) / 3;
+      if (cap != 0 && used_bytes() > used_limit &&
+          (!single_zero.empty() || !general.empty()))
+      {
+        if (approx_bytes() > cap)
+        {
+          clear();
+        }
+        else
+        {
+          single_zero.clear();
+          general.clear();
+          pool_.clear();
+        }
+      }
+    }
+
     // Reserve a contiguous slice of `total` doubles in pool_, enforcing the
     // soft per-thread byte cap before appending.
     double* alloc_entry(size_t total, uint32_t& out_off)
@@ -393,8 +426,8 @@ namespace U3xU4::rme_detail
       const size_t cap = u9_cache_cap_bytes_per_group();
       const size_t used_limit = (cap * 2) / 3;
       if ((cap != 0 && used_bytes() + total * sizeof(double) > used_limit &&
-           !pool_.empty()) ||
-          pool_.size() + total > std::numeric_limits<uint32_t>::max())
+           (!pool_.empty() || !single_zero.empty() || !general.empty())) ||
+          pool_.size() + total >= static_cast<size_t>(kZeroOffset))
       {
         if (cap != 0 && approx_bytes() > cap)
         {
@@ -412,7 +445,23 @@ namespace U3xU4::rme_detail
       return pool_.data() + out_off;
     }
 
-    const double* at(uint32_t off) const noexcept { return pool_.data() + off; }
+    // Reclaim a just-allocated slice if all entries vanish (< kZeroTol),
+    // returning kZeroOffset (0 pool bytes) or `off` unchanged.
+    uint32_t finalize_entry(uint32_t off, size_t total) noexcept
+    {
+      assert(pool_.size() == static_cast<size_t>(off) + total);
+      if (is_zero_block(pool_.data() + off, total))
+      {
+        pool_.resize(off);
+        return kZeroOffset;
+      }
+      return off;
+    }
+
+    const double* at(uint32_t off) const noexcept
+    {
+      return (off == kZeroOffset) ? nullptr : (pool_.data() + off);
+    }
   };
 
   using U3U9ThreadCache =
@@ -454,6 +503,12 @@ namespace U3xU4::rme_detail
           B, A, ABCD, C, AB, rhoABmax, rhoABCDmax, AC, rhoACmax, rhoACBDmax);
       const size_t total =
           static_cast<size_t>(rhoABmax) * rhoABCDmax * rhoACmax * rhoACBDmax;
+      if (U3U9ThreadCache::is_zero_block(z6.data().data(), total))
+      {
+        cache.maybe_evict_for_zero();
+        cache.single_zero.emplace(key, U3U9ThreadCache::kZeroOffset);
+        return nullptr;
+      }
       uint32_t off = 0;
       double* dst = cache.alloc_entry(total, off);
       perm_acdf_to_dcaf_into(z6.data().data(), dst,
@@ -470,6 +525,12 @@ namespace U3xU4::rme_detail
           A, C, ABCD, D, AC, rhoACmax, rhoACBDmax, CD, rhoCDmax, rhoABCDmax);
       const size_t total =
           static_cast<size_t>(rhoACmax) * rhoACBDmax * rhoCDmax * rhoABCDmax;
+      if (U3U9ThreadCache::is_zero_block(u6.data().data(), total))
+      {
+        cache.maybe_evict_for_zero();
+        cache.single_zero.emplace(key, U3U9ThreadCache::kZeroOffset);
+        return nullptr;
+      }
       uint32_t off = 0;
       double* dst = cache.alloc_entry(total, off);
       perm_dfbc_to_dcbf_into(u6.data().data(), dst,
@@ -486,6 +547,12 @@ namespace U3xU4::rme_detail
           A, B, ABCD, D, AB, rhoABmax, rhoABCDmax, BD, rhoBDmax, rhoACBDmax);
       const size_t total =
           static_cast<size_t>(rhoABmax) * rhoABCDmax * rhoBDmax * rhoACBDmax;
+      if (U3U9ThreadCache::is_zero_block(u6.data().data(), total))
+      {
+        cache.maybe_evict_for_zero();
+        cache.single_zero.emplace(key, U3U9ThreadCache::kZeroOffset);
+        return nullptr;
+      }
       uint32_t off = 0;
       double* dst = cache.alloc_entry(total, off);
       perm_acdf_to_dcaf_into(u6.data().data(), dst,
@@ -503,17 +570,32 @@ namespace U3xU4::rme_detail
           C, D, ABCD, B, CD, rhoCDmax, rhoABCDmax, BD, rhoBDmax, rhoACBDmax);
       const size_t total =
           static_cast<size_t>(rhoBDmax) * rhoABCDmax * rhoCDmax * rhoACBDmax;
+      if (U3U9ThreadCache::is_zero_block(z6_core.data().data(),
+                                         z6_core.data().size()))
+      {
+        cache.maybe_evict_for_zero();
+        cache.single_zero.emplace(key, U3U9ThreadCache::kZeroOffset);
+        return nullptr;
+      }
       uint32_t off = 0;
-      double* dst = cache.alloc_entry(total, off);
       if (total == 1)
       {
-        dst[0] = u3::detail::phi3(C, D, CD) *
-                 u3::detail::phi3(B, CD, ABCD) *
-                 u3::detail::phi3(D, B, BD) *
-                 u3::detail::phi3(BD, C, ABCD) * z6_core.data()[0];
+        const double val = u3::detail::phi3(C, D, CD) *
+                           u3::detail::phi3(B, CD, ABCD) *
+                           u3::detail::phi3(D, B, BD) *
+                           u3::detail::phi3(BD, C, ABCD) * z6_core.data()[0];
+        if (std::fabs(val) < U3U9ThreadCache::kZeroTol)
+        {
+          cache.maybe_evict_for_zero();
+          cache.single_zero.emplace(key, U3U9ThreadCache::kZeroOffset);
+          return nullptr;
+        }
+        double* dst = cache.alloc_entry(1, off);
+        dst[0] = val;
       }
       else
       {
+        double* dst = cache.alloc_entry(total, off);
         const auto pCD = get_u3phi(C, D, CD, rhoCDmax);
         const auto pBCD = get_u3phi(B, CD, ABCD, rhoABCDmax);
         const auto pDB = get_u3phi(D, B, BD, rhoBDmax);
@@ -537,6 +619,7 @@ namespace U3xU4::rme_detail
                     f;
                 dst[idx] = s;
               }
+        off = cache.finalize_entry(off, total);
       }
       cache.single_zero.emplace(key, off);
       return cache.at(off);
@@ -564,15 +647,22 @@ namespace U3xU4::rme_detail
         const size_t total =
             static_cast<size_t>(rhoACmax) * rhoBDmax * rhoCDmax * rhoACBDmax;
         uint32_t off = 0;
-        double* dst = cache.alloc_entry(total, off);
         if (total == 1)
         {
           double s = 0.0;
           for (int x = 0; x < rAC_B; ++x) s += z6(0, 0, 0, x) * u6(x, 0, 0, 0);
+          if (std::fabs(s) < U3U9ThreadCache::kZeroTol)
+          {
+            cache.maybe_evict_for_zero();
+            cache.single_zero.emplace(key, U3U9ThreadCache::kZeroOffset);
+            return nullptr;
+          }
+          double* dst = cache.alloc_entry(1, off);
           dst[0] = s;
         }
         else
         {
+          double* dst = cache.alloc_entry(total, off);
           for (int d = 0; d < rhoACmax; ++d)
             for (int e = 0; e < rhoBDmax; ++e)
               for (int b = 0; b < rhoCDmax; ++b)
@@ -587,6 +677,7 @@ namespace U3xU4::rme_detail
                       f;
                   dst[idx] = s;
                 }
+          off = cache.finalize_entry(off, total);
         }
         cache.single_zero.emplace(key, off);
         return cache.at(off);
@@ -604,15 +695,22 @@ namespace U3xU4::rme_detail
         const size_t total =
             static_cast<size_t>(rhoBDmax) * rhoABCDmax * rhoABmax * rhoCDmax;
         uint32_t off = 0;
-        double* dst = cache.alloc_entry(total, off);
         if (total == 1)
         {
           double s = 0.0;
           for (int x = 0; x < rAB_C; ++x) s += z6(0, 0, 0, x) * u6(x, 0, 0, 0);
+          if (std::fabs(s) < U3U9ThreadCache::kZeroTol)
+          {
+            cache.maybe_evict_for_zero();
+            cache.single_zero.emplace(key, U3U9ThreadCache::kZeroOffset);
+            return nullptr;
+          }
+          double* dst = cache.alloc_entry(1, off);
           dst[0] = s;
         }
         else
         {
+          double* dst = cache.alloc_entry(total, off);
           for (int e = 0; e < rhoBDmax; ++e)
             for (int c = 0; c < rhoABCDmax; ++c)
               for (int a = 0; a < rhoABmax; ++a)
@@ -627,6 +725,7 @@ namespace U3xU4::rme_detail
                       b;
                   dst[idx] = s;
                 }
+          off = cache.finalize_entry(off, total);
         }
         cache.single_zero.emplace(key, off);
         return cache.at(off);
@@ -646,16 +745,24 @@ namespace U3xU4::rme_detail
         const size_t total =
             static_cast<size_t>(rhoACmax) * rhoBDmax * rhoABmax * rhoACBDmax;
         uint32_t off = 0;
-        double* dst = cache.alloc_entry(total, off);
         if (total == 1)
         {
           double u_ab0 = 0.0;
           for (int x = 0; x < rAC_D; ++x)
             u_ab0 += z6(0, 0, 0, x) * u6(x, 0, 0, 0);
-          dst[0] = pCA(0, 0, 0, 0) * pDB(0, 0, 0, 0) * u_ab0;
+          const double val = pCA(0, 0, 0, 0) * pDB(0, 0, 0, 0) * u_ab0;
+          if (std::fabs(val) < U3U9ThreadCache::kZeroTol)
+          {
+            cache.maybe_evict_for_zero();
+            cache.single_zero.emplace(key, U3U9ThreadCache::kZeroOffset);
+            return nullptr;
+          }
+          double* dst = cache.alloc_entry(1, off);
+          dst[0] = val;
         }
         else
         {
+          double* dst = cache.alloc_entry(total, off);
           for (int d = 0; d < rhoACmax; ++d)
             for (int e = 0; e < rhoBDmax; ++e)
               for (int a = 0; a < rhoABmax; ++a)
@@ -676,6 +783,7 @@ namespace U3xU4::rme_detail
                       f;
                   dst[idx] = s;
                 }
+          off = cache.finalize_entry(off, total);
         }
         cache.single_zero.emplace(key, off);
         return cache.at(off);
@@ -695,16 +803,24 @@ namespace U3xU4::rme_detail
         const size_t total =
             static_cast<size_t>(rhoACmax) * rhoABCDmax * rhoABmax * rhoCDmax;
         uint32_t off = 0;
-        double* dst = cache.alloc_entry(total, off);
         if (total == 1)
         {
           double u_ab0 = 0.0;
           for (int x = 0; x < rAB_D; ++x)
             u_ab0 += z6(0, 0, 0, x) * u6(x, 0, 0, 0);
-          dst[0] = pBA(0, 0, 0, 0) * pDC(0, 0, 0, 0) * u_ab0;
+          const double val = pBA(0, 0, 0, 0) * pDC(0, 0, 0, 0) * u_ab0;
+          if (std::fabs(val) < U3U9ThreadCache::kZeroTol)
+          {
+            cache.maybe_evict_for_zero();
+            cache.single_zero.emplace(key, U3U9ThreadCache::kZeroOffset);
+            return nullptr;
+          }
+          double* dst = cache.alloc_entry(1, off);
+          dst[0] = val;
         }
         else
         {
+          double* dst = cache.alloc_entry(total, off);
           for (int d = 0; d < rhoACmax; ++d)
             for (int c = 0; c < rhoABCDmax; ++c)
               for (int a = 0; a < rhoABmax; ++a)
@@ -725,6 +841,7 @@ namespace U3xU4::rme_detail
                       b;
                   dst[idx] = s;
                 }
+          off = cache.finalize_entry(off, total);
         }
         cache.single_zero.emplace(key, off);
         return cache.at(off);
@@ -746,17 +863,24 @@ namespace U3xU4::rme_detail
         const size_t total =
             static_cast<size_t>(rhoACmax) * rhoBDmax * rhoABmax * rhoCDmax;
         uint32_t off = 0;
-        double* dst = cache.alloc_entry(total, off);
         if (total == 1)
         {
           double s = 0.0;
           for (int x = 0; x < x_max; ++x)
             for (int y = 0; y < y_max; ++y)
               s += z6(0, y, 0, x) * u6_1(x, 0, 0, 0) * u6_2(y, 0, 0, 0);
+          if (std::fabs(s) < U3U9ThreadCache::kZeroTol)
+          {
+            cache.maybe_evict_for_zero();
+            cache.single_zero.emplace(key, U3U9ThreadCache::kZeroOffset);
+            return nullptr;
+          }
+          double* dst = cache.alloc_entry(1, off);
           dst[0] = s;
         }
         else
         {
+          double* dst = cache.alloc_entry(total, off);
           for (int d = 0; d < rhoACmax; ++d)
             for (int e = 0; e < rhoBDmax; ++e)
               for (int a = 0; a < rhoABmax; ++a)
@@ -772,6 +896,7 @@ namespace U3xU4::rme_detail
                       b;
                   dst[idx] = s;
                 }
+          off = cache.finalize_entry(off, total);
         }
         cache.single_zero.emplace(key, off);
         return cache.at(off);
@@ -795,6 +920,12 @@ namespace U3xU4::rme_detail
         A, B, C, D, AB, CD, AC, BD, ABCD,
         rhoACmax, rhoBDmax, rhoABCDmax, rhoABmax, rhoCDmax, rhoACBDmax);
     const auto& d = view.data();
+    if (U3U9ThreadCache::is_zero_block(d.data(), d.size()))
+    {
+      cache.maybe_evict_for_zero();
+      cache.general.emplace(key, U3U9ThreadCache::kZeroOffset);
+      return nullptr;
+    }
     uint32_t off = 0;
     double* dst = cache.alloc_entry(d.size(), off);
     std::memcpy(dst, d.data(), d.size() * sizeof(double));
@@ -850,6 +981,12 @@ namespace U3xU4::rme_detail
           B, A, ABCD, C, AB, etaABmax, etaABCDmax, AC, etaACmax, etaACBDmax);
       const size_t total =
           static_cast<size_t>(etaABmax) * etaABCDmax * etaACmax * etaACBDmax;
+      if (U4U9ThreadCache::is_zero_block(z6.data().data(), total))
+      {
+        cache.maybe_evict_for_zero();
+        cache.single_zero.emplace(key, U4U9ThreadCache::kZeroOffset);
+        return nullptr;
+      }
       uint32_t off = 0;
       double* dst = cache.alloc_entry(total, off);
       perm_acdf_to_dcaf_into(z6.data().data(), dst,
@@ -866,6 +1003,12 @@ namespace U3xU4::rme_detail
           A, C, ABCD, D, AC, etaACmax, etaACBDmax, CD, etaCDmax, etaABCDmax);
       const size_t total =
           static_cast<size_t>(etaACmax) * etaACBDmax * etaCDmax * etaABCDmax;
+      if (U4U9ThreadCache::is_zero_block(u6.data().data(), total))
+      {
+        cache.maybe_evict_for_zero();
+        cache.single_zero.emplace(key, U4U9ThreadCache::kZeroOffset);
+        return nullptr;
+      }
       uint32_t off = 0;
       double* dst = cache.alloc_entry(total, off);
       perm_dfbc_to_dcbf_into(u6.data().data(), dst,
@@ -882,6 +1025,12 @@ namespace U3xU4::rme_detail
           A, B, ABCD, D, AB, etaABmax, etaABCDmax, BD, etaBDmax, etaACBDmax);
       const size_t total =
           static_cast<size_t>(etaABmax) * etaABCDmax * etaBDmax * etaACBDmax;
+      if (U4U9ThreadCache::is_zero_block(u6.data().data(), total))
+      {
+        cache.maybe_evict_for_zero();
+        cache.single_zero.emplace(key, U4U9ThreadCache::kZeroOffset);
+        return nullptr;
+      }
       uint32_t off = 0;
       double* dst = cache.alloc_entry(total, off);
       perm_acdf_to_dcaf_into(u6.data().data(), dst,
@@ -898,17 +1047,32 @@ namespace U3xU4::rme_detail
           C, D, ABCD, B, CD, etaCDmax, etaABCDmax, BD, etaBDmax, etaACBDmax);
       const size_t total =
           static_cast<size_t>(etaBDmax) * etaABCDmax * etaCDmax * etaACBDmax;
+      if (U4U9ThreadCache::is_zero_block(z6_core.data().data(),
+                                         z6_core.data().size()))
+      {
+        cache.maybe_evict_for_zero();
+        cache.single_zero.emplace(key, U4U9ThreadCache::kZeroOffset);
+        return nullptr;
+      }
       uint32_t off = 0;
-      double* dst = cache.alloc_entry(total, off);
       if (total == 1)
       {
-        dst[0] = u4::detail::phi4(C, D, CD) *
-                 u4::detail::phi4(B, CD, ABCD) *
-                 u4::detail::phi4(D, B, BD) *
-                 u4::detail::phi4(BD, C, ABCD) * z6_core.data()[0];
+        const double val = u4::detail::phi4(C, D, CD) *
+                           u4::detail::phi4(B, CD, ABCD) *
+                           u4::detail::phi4(D, B, BD) *
+                           u4::detail::phi4(BD, C, ABCD) * z6_core.data()[0];
+        if (std::fabs(val) < U4U9ThreadCache::kZeroTol)
+        {
+          cache.maybe_evict_for_zero();
+          cache.single_zero.emplace(key, U4U9ThreadCache::kZeroOffset);
+          return nullptr;
+        }
+        double* dst = cache.alloc_entry(1, off);
+        dst[0] = val;
       }
       else
       {
+        double* dst = cache.alloc_entry(total, off);
         const auto pCD = get_u4phi(C, D, CD, etaCDmax);
         const auto pBCD = get_u4phi(B, CD, ABCD, etaABCDmax);
         const auto pDB = get_u4phi(D, B, BD, etaBDmax);
@@ -932,6 +1096,7 @@ namespace U3xU4::rme_detail
                     f;
                 dst[idx] = s;
               }
+        off = cache.finalize_entry(off, total);
       }
       cache.single_zero.emplace(key, off);
       return cache.at(off);
@@ -959,15 +1124,22 @@ namespace U3xU4::rme_detail
         const size_t total =
             static_cast<size_t>(etaACmax) * etaBDmax * etaCDmax * etaACBDmax;
         uint32_t off = 0;
-        double* dst = cache.alloc_entry(total, off);
         if (total == 1)
         {
           double s = 0.0;
           for (int x = 0; x < eAC_B; ++x) s += z6(0, 0, 0, x) * u6(x, 0, 0, 0);
+          if (std::fabs(s) < U4U9ThreadCache::kZeroTol)
+          {
+            cache.maybe_evict_for_zero();
+            cache.single_zero.emplace(key, U4U9ThreadCache::kZeroOffset);
+            return nullptr;
+          }
+          double* dst = cache.alloc_entry(1, off);
           dst[0] = s;
         }
         else
         {
+          double* dst = cache.alloc_entry(total, off);
           for (int d = 0; d < etaACmax; ++d)
             for (int e = 0; e < etaBDmax; ++e)
               for (int b = 0; b < etaCDmax; ++b)
@@ -982,6 +1154,7 @@ namespace U3xU4::rme_detail
                       f;
                   dst[idx] = s;
                 }
+          off = cache.finalize_entry(off, total);
         }
         cache.single_zero.emplace(key, off);
         return cache.at(off);
@@ -999,15 +1172,22 @@ namespace U3xU4::rme_detail
         const size_t total =
             static_cast<size_t>(etaBDmax) * etaABCDmax * etaABmax * etaCDmax;
         uint32_t off = 0;
-        double* dst = cache.alloc_entry(total, off);
         if (total == 1)
         {
           double s = 0.0;
           for (int x = 0; x < eAB_C; ++x) s += z6(0, 0, 0, x) * u6(x, 0, 0, 0);
+          if (std::fabs(s) < U4U9ThreadCache::kZeroTol)
+          {
+            cache.maybe_evict_for_zero();
+            cache.single_zero.emplace(key, U4U9ThreadCache::kZeroOffset);
+            return nullptr;
+          }
+          double* dst = cache.alloc_entry(1, off);
           dst[0] = s;
         }
         else
         {
+          double* dst = cache.alloc_entry(total, off);
           for (int e = 0; e < etaBDmax; ++e)
             for (int c = 0; c < etaABCDmax; ++c)
               for (int a = 0; a < etaABmax; ++a)
@@ -1022,6 +1202,7 @@ namespace U3xU4::rme_detail
                       b;
                   dst[idx] = s;
                 }
+          off = cache.finalize_entry(off, total);
         }
         cache.single_zero.emplace(key, off);
         return cache.at(off);
@@ -1041,16 +1222,24 @@ namespace U3xU4::rme_detail
         const size_t total =
             static_cast<size_t>(etaACmax) * etaBDmax * etaABmax * etaACBDmax;
         uint32_t off = 0;
-        double* dst = cache.alloc_entry(total, off);
         if (total == 1)
         {
           double u_ab0 = 0.0;
           for (int x = 0; x < eAC_D; ++x)
             u_ab0 += z6(0, 0, 0, x) * u6(x, 0, 0, 0);
-          dst[0] = pCA(0, 0, 0, 0) * pDB(0, 0, 0, 0) * u_ab0;
+          const double val = pCA(0, 0, 0, 0) * pDB(0, 0, 0, 0) * u_ab0;
+          if (std::fabs(val) < U4U9ThreadCache::kZeroTol)
+          {
+            cache.maybe_evict_for_zero();
+            cache.single_zero.emplace(key, U4U9ThreadCache::kZeroOffset);
+            return nullptr;
+          }
+          double* dst = cache.alloc_entry(1, off);
+          dst[0] = val;
         }
         else
         {
+          double* dst = cache.alloc_entry(total, off);
           for (int d = 0; d < etaACmax; ++d)
             for (int e = 0; e < etaBDmax; ++e)
               for (int a = 0; a < etaABmax; ++a)
@@ -1071,6 +1260,7 @@ namespace U3xU4::rme_detail
                       f;
                   dst[idx] = s;
                 }
+          off = cache.finalize_entry(off, total);
         }
         cache.single_zero.emplace(key, off);
         return cache.at(off);
@@ -1090,16 +1280,24 @@ namespace U3xU4::rme_detail
         const size_t total =
             static_cast<size_t>(etaACmax) * etaABCDmax * etaABmax * etaCDmax;
         uint32_t off = 0;
-        double* dst = cache.alloc_entry(total, off);
         if (total == 1)
         {
           double u_ab0 = 0.0;
           for (int x = 0; x < eAB_D; ++x)
             u_ab0 += z6(0, 0, 0, x) * u6(x, 0, 0, 0);
-          dst[0] = pBA(0, 0, 0, 0) * pDC(0, 0, 0, 0) * u_ab0;
+          const double val = pBA(0, 0, 0, 0) * pDC(0, 0, 0, 0) * u_ab0;
+          if (std::fabs(val) < U4U9ThreadCache::kZeroTol)
+          {
+            cache.maybe_evict_for_zero();
+            cache.single_zero.emplace(key, U4U9ThreadCache::kZeroOffset);
+            return nullptr;
+          }
+          double* dst = cache.alloc_entry(1, off);
+          dst[0] = val;
         }
         else
         {
+          double* dst = cache.alloc_entry(total, off);
           for (int d = 0; d < etaACmax; ++d)
             for (int c = 0; c < etaABCDmax; ++c)
               for (int a = 0; a < etaABmax; ++a)
@@ -1120,6 +1318,7 @@ namespace U3xU4::rme_detail
                       b;
                   dst[idx] = s;
                 }
+          off = cache.finalize_entry(off, total);
         }
         cache.single_zero.emplace(key, off);
         return cache.at(off);
@@ -1141,17 +1340,24 @@ namespace U3xU4::rme_detail
         const size_t total =
             static_cast<size_t>(etaACmax) * etaBDmax * etaABmax * etaCDmax;
         uint32_t off = 0;
-        double* dst = cache.alloc_entry(total, off);
         if (total == 1)
         {
           double s = 0.0;
           for (int x = 0; x < x_max; ++x)
             for (int y = 0; y < y_max; ++y)
               s += z6(0, y, 0, x) * u6_1(x, 0, 0, 0) * u6_2(y, 0, 0, 0);
+          if (std::fabs(s) < U4U9ThreadCache::kZeroTol)
+          {
+            cache.maybe_evict_for_zero();
+            cache.single_zero.emplace(key, U4U9ThreadCache::kZeroOffset);
+            return nullptr;
+          }
+          double* dst = cache.alloc_entry(1, off);
           dst[0] = s;
         }
         else
         {
+          double* dst = cache.alloc_entry(total, off);
           for (int d = 0; d < etaACmax; ++d)
             for (int e = 0; e < etaBDmax; ++e)
               for (int a = 0; a < etaABmax; ++a)
@@ -1167,6 +1373,7 @@ namespace U3xU4::rme_detail
                       b;
                   dst[idx] = s;
                 }
+          off = cache.finalize_entry(off, total);
         }
         cache.single_zero.emplace(key, off);
         return cache.at(off);
@@ -1194,6 +1401,12 @@ namespace U3xU4::rme_detail
         A, B, C, D, AB, CD, AC, BD, ABCD,
         etaACmax, etaBDmax, etaABCDmax, etaABmax, etaCDmax, etaACBDmax);
     const auto& d = view.data();
+    if (U4U9ThreadCache::is_zero_block(d.data(), d.size()))
+    {
+      cache.maybe_evict_for_zero();
+      cache.general.emplace(key, U4U9ThreadCache::kZeroOffset);
+      return nullptr;
+    }
     uint32_t off = 0;
     double* dst = cache.alloc_entry(d.size(), off);
     std::memcpy(dst, d.data(), d.size() * sizeof(double));

@@ -462,6 +462,7 @@ namespace U3xU4
     sam::clear();
     if (flush_rme)
     {
+      if (tensor_shell_info_) tensor_shell_info_->reset_rme_files();
       int finalized = 0;
 #ifdef USE_MPI
       MPI_Finalized(&finalized);
@@ -588,6 +589,7 @@ namespace U3xU4
 
     tensor_shell_info_ =
         std::make_unique<TensorShellInfo>(precompute_tensor_shell_info(tensors_));
+    tensor_shell_info_->bind_rme_db(rme_db_);
     label_ids_ = build_label_ids(basis_, labels);
 
     // Scope all transient prep tables so they are released before sorting and
@@ -708,7 +710,9 @@ namespace U3xU4
               ? std::clamp<size_t>(524'288 / n_op_words, 2048, 65536)
               : 0;
 
-      const auto& shell_masks = tensor_shell_info_->shell_mask;
+      const auto& tinfo = *tensor_shell_info_;
+      const size_t prep_chunk = std::clamp<size_t>(
+          dist_pairs.size() / (static_cast<size_t>(max_threads) * 64), 1, 64);
 
 #ifdef USE_OPENMP
 #pragma omp parallel
@@ -722,6 +726,9 @@ namespace U3xU4
         std::vector<uint32_t> tensors1;
         std::vector<uint32_t> tensors2;
         std::vector<int> delta_fallback;
+        std::vector<int> bra_dist_to_gamma;
+        std::vector<int> ket_dist_to_gamma;
+        ShellCouplingMemo coupling_memo(tinfo.shell_checks.size());
         std::vector<uint64_t> tensors2_op_bits(n_op_words, 0);
 
         boost::unordered_flat_map<uint64_t, size_t> term_cache;
@@ -762,57 +769,23 @@ namespace U3xU4
         };
 
 #ifdef USE_OPENMP
-#pragma omp for schedule(dynamic)
+#pragma omp for schedule(dynamic, prep_chunk)
 #endif
         for (size_t p = 0; p < dist_pairs.size(); ++p)
         {
           auto [bra_dist_id, ket_dist_id] = dist_pairs[p];
 
           auto bra_dist = basis_.distribution(bra_dist_id);
-          const auto& bra_gamma_irreps_ids = basis_.group_dists[bra_dist_id];
-          auto bra_dist_to_gamma = map_by_positive_order(bra_dist);
-
           auto ket_dist = basis_.distribution(ket_dist_id);
-          const auto& ket_gamma_irreps_ids = basis_.group_dists[ket_dist_id];
-          auto ket_dist_to_gamma = map_by_positive_order(ket_dist);
 
-          const size_t n_shells = ket_dist.size();
-          auto all_shells_particles = [&](const auto& tensor)
-          {
-            if (n_shells <= 32)
-            {
-              int delta[32]{};
-              for (const auto& G : tensor.Gammas())
-              {
-                const size_t n = static_cast<size_t>(G.shell());
-                if (n >= n_shells) return false;
-                delta[n] = G.num_ads() - G.num_ats();
-                if (ket_dist[n] < G.num_ats()) return false;
-              }
-              for (size_t n = 0; n < n_shells; ++n)
-                if (ket_dist[n] + delta[n] != bra_dist[n]) return false;
-              return true;
-            }
-            delta_fallback.assign(n_shells, 0);
-            for (const auto& G : tensor.Gammas())
-            {
-              const size_t n = static_cast<size_t>(G.shell());
-              if (n >= n_shells) return false;
-              delta_fallback[n] = G.num_ads() - G.num_ats();
-              if (ket_dist[n] < G.num_ats()) return false;
-            }
-            for (size_t n = 0; n < n_shells; ++n)
-              if (ket_dist[n] + delta_fallback[n] != bra_dist[n]) return false;
-            return true;
-          };
-
-          tensors1.clear();
-          for (size_t i = 0; i < tensors_.size(); ++i)
-          {
-            if (all_shells_particles(tensors_[i]))
-              tensors1.push_back(static_cast<uint32_t>(i));
-          }
+          const DistMatchSummary dist_match = filter_dist_pair_tensors(
+              tinfo, tensors_, bra_dist, ket_dist, tensors1, delta_fallback);
           if (tensors1.empty()) continue;
+
+          const auto& bra_gamma_irreps_ids = basis_.group_dists[bra_dist_id];
+          const auto& ket_gamma_irreps_ids = basis_.group_dists[ket_dist_id];
+          fill_positive_order(bra_dist, bra_dist_to_gamma);
+          fill_positive_order(ket_dist, ket_dist_to_gamma);
 
           for (const auto& [bra_gamma_id, bra_irrep_ids] : bra_gamma_irreps_ids)
           {
@@ -824,42 +797,9 @@ namespace U3xU4
               if (bra_gamma_id < ket_gamma_id) continue;
               auto ket_gamma = basis_.gamma(ket_gamma_id);
 
-              const uint32_t diff_shell_mask = compute_diff_shell_mask(
-                  bra_dist_to_gamma, bra_gamma, ket_dist_to_gamma, ket_gamma);
-
-              auto single_shell_coupling = [&](const auto& G)
-              {
-                const auto n = G.shell();
-                su3::irrep i3, f3;
-                u4::irrep i4, f4;
-                if (bra_dist_to_gamma[n] >= 0)
-                {
-                  f3 = bra_gamma[bra_dist_to_gamma[n]].su3;
-                  f4 = bra_gamma[bra_dist_to_gamma[n]].u4;
-                }
-                if (ket_dist_to_gamma[n] >= 0)
-                {
-                  i3 = ket_gamma[ket_dist_to_gamma[n]].su3;
-                  i4 = ket_gamma[ket_dist_to_gamma[n]].u4;
-                }
-                return u3::Rho(i3, G.u3(), f3) > 0 &&
-                       u4::Eta(i4, G.u4(), f4) > 0;
-              };
-
-              auto all_shells_coupling = [&](const auto& tensor)
-              {
-                return std::all_of(tensor.Gammas().begin(),
-                                   tensor.Gammas().end(),
-                                   single_shell_coupling);
-              };
-
-              tensors2.clear();
-              for (const uint32_t i : tensors1)
-              {
-                if ((shell_masks[i] & diff_shell_mask) != diff_shell_mask)
-                  continue;
-                if (all_shells_coupling(tensors_[i])) tensors2.push_back(i);
-              }
+              filter_gamma_pair_tensors(
+                  tinfo, tensors1, dist_match, bra_dist_to_gamma, bra_gamma,
+                  ket_dist_to_gamma, ket_gamma, coupling_memo, tensors2);
               if (tensors2.empty()) continue;
 
               // Union of terminal operator irreps available in tensors2
@@ -917,6 +857,7 @@ namespace U3xU4
       } // parallel prep region exits; per-thread term_cache freed immediately
 
       // Release prep inputs before streaming-merge into persistent CSR arrays
+      tensor_shell_info_->release_prep_indices();
       decltype(dist_pairs)().swap(dist_pairs);
       std::vector<uint64_t>().swap(tensor_op_bits);
       std::vector<std::pair<u3::irrep, u4::irrep>>().swap(unique_op_terms);
@@ -997,34 +938,85 @@ namespace U3xU4
     assert(connected_irreps_.size() == connected_irreps_.capacity() ||
            connected_irreps_.empty());
 
-    // Sort connected_irreps_ by terminal (bra_irr, ket_irr), then (bra_id, ket_id)
-    std::sort(connected_irreps_.begin(), connected_irreps_.end(),
-              [&](const CompactPair& a, const CompactPair& b)
-              {
-                const auto& ta_bra = term[a.bra_id];
-                const auto& tb_bra = term[b.bra_id];
-                if (ta_bra != tb_bra) return ta_bra < tb_bra;
-                const auto& ta_ket = term[a.ket_id];
-                const auto& tb_ket = term[b.ket_id];
-                if (ta_ket != tb_ket) return ta_ket < tb_ket;
-                if (a.bra_id != b.bra_id) return a.bra_id < b.bra_id;
-                return a.ket_id < b.ket_id;
-              });
-
-    // Record contiguous [begin, end) spans for each distinct (term_bra, term_ket)
-    // block instead of storing asm_block_id on every pair.
+    // Sort connected_irreps_ by terminal (bra_irr, ket_irr), then (bra_id,
+    // ket_id) using zero-extra-RAM in-place bra_rank bucketing + parallel
+    // per-bucket sort with L1-resident uint16_t terminal ranks.
     if (!connected_irreps_.empty())
     {
-      asm_block_offsets_.clear();
-      asm_block_offsets_.push_back(0);
-      for (size_t ci = 1; ci < connected_irreps_.size(); ++ci)
+      const TerminalRanks ranks = make_terminal_ranks(term);
+      const auto bucket_start =
+          partition_by_bra_rank_inplace(connected_irreps_, ranks);
+      const size_t n_tb = ranks.n_unique;
+
+      std::vector<size_t> active_tbs;
+      active_tbs.reserve(n_tb);
+      for (size_t tb = 0; tb < n_tb; ++tb)
+        if (bucket_start[tb] < bucket_start[tb + 1]) active_tbs.push_back(tb);
+      std::sort(active_tbs.begin(), active_tbs.end(), [&](size_t a, size_t b)
       {
-        const auto& cur = connected_irreps_[ci];
-        const auto& prev = connected_irreps_[ci - 1];
-        if (term[cur.bra_id] != term[prev.bra_id] ||
-            term[cur.ket_id] != term[prev.ket_id])
+        return (bucket_start[a + 1] - bucket_start[a]) >
+               (bucket_start[b + 1] - bucket_start[b]);
+      });
+
+      const size_t n_active = active_tbs.size();
+      const bool use_u16 = ranks.is_u16();
+      const uint16_t* const r16 = use_u16 ? ranks.rank16.data() : nullptr;
+      const uint32_t* const r32 = use_u16 ? nullptr : ranks.rank32.data();
+
+#ifdef USE_OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if (connected_irreps_.size() >= 16384)
+#endif
+      for (size_t idx = 0; idx < n_active; ++idx)
+      {
+        const size_t tb = active_tbs[idx];
+        const size_t beg = bucket_start[tb];
+        const size_t end = bucket_start[tb + 1];
+        if (use_u16)
         {
-          asm_block_offsets_.push_back(static_cast<uint32_t>(ci));
+          std::sort(connected_irreps_.begin() + beg,
+                    connected_irreps_.begin() + end,
+                    [r16](const CompactPair& a, const CompactPair& b)
+          {
+            const uint16_t ka = r16[a.ket_id];
+            const uint16_t kb = r16[b.ket_id];
+            if (ka != kb) return ka < kb;
+            if (a.bra_id != b.bra_id) return a.bra_id < b.bra_id;
+            return a.ket_id < b.ket_id;
+          });
+        }
+        else
+        {
+          std::sort(connected_irreps_.begin() + beg,
+                    connected_irreps_.begin() + end,
+                    [r32](const CompactPair& a, const CompactPair& b)
+          {
+            const uint32_t ka = r32[a.ket_id];
+            const uint32_t kb = r32[b.ket_id];
+            if (ka != kb) return ka < kb;
+            if (a.bra_id != b.bra_id) return a.bra_id < b.bra_id;
+            return a.ket_id < b.ket_id;
+          });
+        }
+      }
+
+      // Record contiguous [begin, end) spans for each distinct
+      // (term_bra, term_ket) block instead of storing asm_block_id per pair.
+      asm_block_offsets_.clear();
+      for (size_t tb = 0; tb < n_tb; ++tb)
+      {
+        const size_t beg = bucket_start[tb];
+        const size_t end = bucket_start[tb + 1];
+        if (beg == end) continue;
+        asm_block_offsets_.push_back(static_cast<uint32_t>(beg));
+        uint32_t prev_k = ranks.at(connected_irreps_[beg].ket_id);
+        for (size_t ci = beg + 1; ci < end; ++ci)
+        {
+          const uint32_t cur_k = ranks.at(connected_irreps_[ci].ket_id);
+          if (cur_k != prev_k)
+          {
+            asm_block_offsets_.push_back(static_cast<uint32_t>(ci));
+            prev_k = cur_k;
+          }
         }
       }
       asm_block_offsets_.push_back(
@@ -1207,7 +1199,7 @@ namespace U3xU4
         gelfand_labels_, rme_db_,
         cgcs, racah9, wigU3SO3db, wigU4SU2SU2db,
         qs.uT_view, qs.single_rme_cache, qs.rme_scratch, qs.w_cache,
-        qs.MEs.data());
+        qs.MEs.data(), /*lazy_zero_me=*/false, pair.tensor_set_id);
   }
 
   void OnDemandHamiltonian::compute_irrep_pair_diagonal(size_t ci,
@@ -1289,6 +1281,7 @@ namespace U3xU4
     MPI_Comm_size(MPI_COMM_WORLD, &mpi_size);
 #endif
 
+    if (tensor_shell_info_) tensor_shell_info_->bind_rme_db(rme_db_);
 #ifdef USE_OPENMP
 #pragma omp parallel
     {
@@ -1414,6 +1407,7 @@ namespace U3xU4
     MPI_Comm_size(MPI_COMM_WORLD, &mpi_size);
 #endif
 
+    if (tensor_shell_info_) tensor_shell_info_->bind_rme_db(rme_db_);
 #ifdef USE_OPENMP
 #pragma omp parallel
     {
@@ -1659,6 +1653,7 @@ namespace U3xU4
     MPI_Comm_size(MPI_COMM_WORLD, &mpi_size);
 #endif
 
+    if (tensor_shell_info_) tensor_shell_info_->bind_rme_db(rme_db_);
 #ifdef USE_OPENMP
 #pragma omp parallel
     {
@@ -1984,6 +1979,7 @@ namespace U3xU4
     MPI_Comm_size(MPI_COMM_WORLD, &mpi_size);
 #endif
 
+    if (tensor_shell_info_) tensor_shell_info_->bind_rme_db(rme_db_);
 #ifdef USE_OPENMP
 #pragma omp parallel
     {
@@ -2175,6 +2171,7 @@ namespace U3xU4
     MPI_Comm_size(MPI_COMM_WORLD, &mpi_size);
 #endif
 
+    if (tensor_shell_info_) tensor_shell_info_->bind_rme_db(rme_db_);
 #ifdef USE_OPENMP
 #pragma omp parallel
     {
